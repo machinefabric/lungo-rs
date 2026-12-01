@@ -349,7 +349,8 @@ pub fn run(s: &Settings) -> Result<Vec<String>> {
 /// Append one JSON line to `file` for each of `written`, as soon as it is written, so a run that
 /// fails later has still reported what it wrote: `{"path": …, "sha256": …}` for a file, with the
 /// SHA-256 of its bytes in lowercase hex, and `{"path": …, "removed": true}` for a file it took
-/// out of an output. Each path is absolute. Nothing when no file is given.
+/// out of an output. Each path is absolute, with no `.` or `..` part
+/// ([`lungo_driver::normalized_path`]). Nothing when no file is given.
 pub fn report_writes(file: Option<&Path>, written: &[output::Written]) -> Result<()> {
     let Some(file) = file else {
         return Ok(());
@@ -375,7 +376,7 @@ pub fn report_writes(file: Option<&Path>, written: &[output::Written]) -> Result
 }
 
 fn absolute(path: &Path) -> Result<String> {
-    let path = std::path::absolute(path).map_err(|e| Error::io(format!("cannot resolve {}", path.display()), e))?;
+    let path = lungo_driver::normalized_path(path)?;
     path.to_str()
         .map(str::to_owned)
         .ok_or_else(|| Error::Environment(format!("{} is not UTF-8, so it cannot be reported", path.display())))

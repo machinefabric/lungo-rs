@@ -7,7 +7,7 @@ use lungo_protocol::{PackageOrigin, Success};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// The record of one generation (`build-info.json`): the build key and everything it covers.
 /// Paths are relative, so the record carries no machine-specific absolute paths.
@@ -96,9 +96,9 @@ pub const BUILD_INFO: &str = "build-info.json";
 /// does. Recording a path that climbs out of the project would write where the dependencies sit
 /// on this machine into the output.
 fn input_key(project: &Path, packages: &[(String, PathBuf)], rel: &str) -> Result<String> {
-    let path = lexical(&project.join(rel));
-    let owner = std::iter::once((None, lexical(project)))
-        .chain(packages.iter().map(|(name, dir)| (Some(name.as_str()), lexical(dir))))
+    let path = crate::lexical(&project.join(rel));
+    let owner = std::iter::once((None, crate::lexical(project)))
+        .chain(packages.iter().map(|(name, dir)| (Some(name.as_str()), crate::lexical(dir))))
         .filter(|(_, dir)| path.starts_with(dir))
         .max_by_key(|(_, dir)| dir.components().count());
     match owner {
@@ -117,22 +117,6 @@ fn resolve_input(project: &Path, packages: &[(String, PathBuf)], key: &str) -> O
         Some((name, rel)) => packages.iter().find(|(n, _)| n == name).map(|(_, dir)| dir.join(rel)),
         None => Some(project.join(key)),
     }
-}
-
-/// `path` with `.` and `name/..` removed, without consulting the file system: a dependency may be
-/// named through a directory the project's own path climbs out of.
-fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir if matches!(out.components().next_back(), Some(Component::Normal(_))) => {
-                out.pop();
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Whether the relative path `rel` climbs out of the directory it is relative to.
@@ -272,7 +256,7 @@ pub fn publish(
     let mut info = info.clone();
     let mut written = BTreeMap::new();
     for (rel, bytes) in entries {
-        if rel.starts_with('/') || rel.split('/').any(|c| c == ".." || c.is_empty()) {
+        if rel.starts_with('/') || rel.split('/').any(|c| c == ".." || c == "." || c.is_empty()) {
             return Err(Error::Environment(format!(
                 "refusing to write generated file outside the output directory: {rel}"
             )));
@@ -353,7 +337,7 @@ pub fn replace_products(out_dir: &Path, products: &BTreeMap<String, Vec<u8>>) ->
     }
     let mut written = Vec::new();
     for (rel, bytes) in products {
-        if rel.starts_with('/') || rel.split('/').any(|c| c == ".." || c.is_empty()) {
+        if rel.starts_with('/') || rel.split('/').any(|c| c == ".." || c == "." || c.is_empty()) {
             return Err(Error::Environment(format!("refusing to write a product outside the output directory: {rel}")));
         }
         if bytes.is_empty() {
@@ -470,6 +454,28 @@ mod platform_product_tests {
         let products: BTreeMap<String, Vec<u8>> = [("program.wasm".to_string(), b"x".to_vec())].into();
         assert!(replace_products(root.path(), &products).is_err());
         assert!(!root.path().join("program.wasm").exists());
+    }
+
+    /// TEST0409: A generated file or product named with a `.`, `..` or empty part, or from the
+    /// root, is refused, naming it, and nothing is published: every file an output holds is the
+    /// output's path followed by plain names.
+    #[test]
+    fn test0409_a_generated_name_with_a_dot_part_is_refused() {
+        let root = Scratch::new("dot-names");
+        let out = root.path().join("out");
+        for name in ["a/./b.js", "./b.js", "a/../b.js", "../b.js", "a//b.js", "/b.js"] {
+            let files: BTreeMap<String, String> = [(name.to_string(), "js".to_string())].into();
+            let refused = publish(&out, &files, &BTreeMap::new(), &record()).unwrap_err().to_string();
+            assert!(refused.contains(&format!("outside the output directory: {name}")), "{refused}");
+            assert!(!out.exists(), "{name} published an output");
+        }
+        publish(&out, &[("index.js".to_string(), "js".to_string())].into(), &BTreeMap::new(), &record()).unwrap();
+        for name in ["./program.wasm", "a/./program.wasm", "../program.wasm"] {
+            let products: BTreeMap<String, Vec<u8>> = [(name.to_string(), b"x".to_vec())].into();
+            let refused = replace_products(&out, &products).unwrap_err().to_string();
+            assert!(refused.contains(&format!("outside the output directory: {name}")), "{refused}");
+        }
+        assert_eq!(file_paths(&out).unwrap(), vec![BUILD_INFO.to_string(), "index.js".to_string()]);
     }
 
     /// Every file under `dir` with the SHA-256 of what it holds, as read back from the disk.
@@ -603,7 +609,7 @@ mod input_path_tests {
         for (rel, key) in cases {
             assert_eq!(input_key(&project, &packages, rel).unwrap(), key, "{rel}");
             let back = resolve_input(&project, &packages, key).expect("the package is locked");
-            assert_eq!(lexical(&back), lexical(&project.join(rel)), "{key} does not name {rel}");
+            assert_eq!(crate::lexical(&back), crate::lexical(&project.join(rel)), "{key} does not name {rel}");
         }
         let outside = input_key(&project, &packages, "../../elsewhere/Other.lean");
         assert!(outside.is_err(), "an input outside the project and its packages was recorded: {outside:?}");

@@ -556,6 +556,43 @@ pub fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
     dunce::canonicalize(path)
 }
 
+/// `path` with `.` and `name/..` removed, without consulting the file system: a dependency may be
+/// named through a directory the project's own path climbs out of.
+pub(crate) fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(out.components().next_back(), Some(Component::Normal(_))) => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `path` made absolute against the current directory, with every `.` part removed and every
+/// `name/..` taken out, without consulting the file system: the path with no `.` or `..` part,
+/// as a reader that compares paths part by part names it. Taken out this way, a `..` names the
+/// directory the operating system reaches wherever no part before it is a symbolic link, as in
+/// a path under a canonical one ([`canonical_path`]). A path that climbs above the root of its
+/// file system is refused, naming it.
+pub fn normalized_path(path: &Path) -> Result<PathBuf> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|e| Error::io("cannot determine the current directory", e))?.join(path)
+    };
+    let normalized = lexical(&joined);
+    if normalized.components().any(|c| c == Component::ParentDir) {
+        return Err(Error::Configuration(format!("{} climbs above the root of its file system", path.display())));
+    }
+    // A Windows path relative to a drive's current directory (`C:x`) is settled here; nothing
+    // is left for it to resolve a `..` in.
+    std::path::absolute(&normalized).map_err(|e| Error::io(format!("cannot resolve {}", path.display()), e))
+}
+
 /// `path` relative to `base`, `/`-separated, using `..` where needed. Never absolute.
 pub fn relative_path(base: &Path, path: &Path) -> String {
     let base: Vec<Component> = base.components().collect();
@@ -574,6 +611,21 @@ pub fn relative_path(base: &Path, path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TEST0408: a normalized path is absolute and has no `.` or `..` part; a path that climbs
+    /// above the root of its file system is refused, naming it.
+    #[test]
+    fn test0408_a_normalized_path_has_no_dot_parts_and_never_climbs_above_the_root() {
+        let root = std::path::absolute(Path::new("/")).unwrap();
+        let under = root.join("a").join("b");
+        assert_eq!(normalized_path(&under.join("./c/../../d/.")).unwrap(), root.join("a").join("d"));
+        assert_eq!(normalized_path(&under.join("..").join("..")).unwrap(), root);
+        let relative = normalized_path(Path::new("x/../y")).unwrap();
+        assert_eq!(relative, std::env::current_dir().unwrap().join("y"));
+        let climbing = root.join("a").join("..").join("..");
+        let refused = normalized_path(&climbing).unwrap_err().to_string();
+        assert!(refused.contains(&format!("{} climbs above the root", climbing.display())), "{refused}");
+    }
 
     /// TEST0135: relative paths never leak absolute prefixes
     #[test]

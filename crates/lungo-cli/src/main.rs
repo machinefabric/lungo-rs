@@ -139,6 +139,10 @@ struct GenerateArgs {
     /// is up to date writes nothing and reports nothing.
     #[arg(long, value_name = "FILE", conflicts_with = "verify")]
     report_writes: Option<PathBuf>,
+    /// Refuse, before generating anything, every output directory that is not inside DIR, naming
+    /// it: a tool that runs `generate` inside a tree keeps every file it writes in that tree.
+    #[arg(long, value_name = "DIR")]
+    outputs_within: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -491,10 +495,10 @@ fn generate_settings<'a>(
     args: GenerateArgs,
 ) -> Result<Settings<'a>> {
     // Paths of the configuration are relative to its file, paths of the command line to the
-    // current directory.
-    let resolve = |p: &Path| if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
-    let cwd = std::env::current_dir().map_err(|e| Error::io("cannot determine the current directory", e))?;
-    let resolve_arg = |p: &Path| cwd.join(p);
+    // current directory. Each is resolved to its absolute path with no `.` or `..` part, the one
+    // path every message and report names it by, and that two outputs are compared by.
+    let resolve = |p: &Path| lungo_driver::normalized_path(&base.join(p));
+    let resolve_arg = |p: &Path| lungo_driver::normalized_path(p);
     let mut rust_out = None;
     let mut outputs: Vec<Output> = Vec::new();
     let mut cli_options: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
@@ -513,11 +517,11 @@ fn generate_settings<'a>(
     };
     let extern_types = |language: &str| file.language(language).map(|l| l.extern_types.clone()).unwrap_or_default();
     if flags.outs.is_empty() {
-        rust_out = file.rust.out_dir.as_deref().map(resolve);
+        rust_out = file.rust.out_dir.as_deref().map(resolve).transpose()?;
         for (language, settings) in file.languages() {
             if let Some(out) = &settings.out {
                 outputs.push(Output {
-                    dir: resolve(out),
+                    dir: resolve(out)?,
                     options: options(&language),
                     extern_types: extern_types(&language),
                     language,
@@ -532,7 +536,7 @@ fn generate_settings<'a>(
     } else {
         for (language, dir) in flags.outs {
             if language == "rust" {
-                if rust_out.replace(resolve_arg(&dir)).is_some() {
+                if rust_out.replace(resolve_arg(&dir)?).is_some() {
                     return Err(Error::Configuration("--rust_out is given twice".into()));
                 }
                 continue;
@@ -541,7 +545,7 @@ fn generate_settings<'a>(
                 return Err(Error::Configuration(format!("--{language}_out is given twice")));
             }
             outputs.push(Output {
-                dir: resolve_arg(&dir),
+                dir: resolve_arg(&dir)?,
                 options: options(&language),
                 extern_types: extern_types(&language),
                 language,
@@ -562,6 +566,21 @@ fn generate_settings<'a>(
             w[1].display()
         )));
     }
+    if let Some(within) = &args.outputs_within {
+        let within = resolve_arg(within)?;
+        // Inside the directory as given, or as the file system names it: the configuration's
+        // folder, and so every output named relative to it, is resolved.
+        let resolved = lungo_driver::canonical_path(&within)
+            .map_err(|e| Error::io(format!("cannot resolve {} (--outputs-within)", within.display()), e))?;
+        let inside = |dir: &Path| [&within, &resolved].into_iter().any(|w| dir.starts_with(w) && dir != w.as_path());
+        if let Some(dir) = dirs.iter().find(|dir| !inside(dir)) {
+            return Err(Error::Configuration(format!(
+                "the output {} is not inside {} (--outputs-within)",
+                dir.display(),
+                within.display()
+            )));
+        }
+    }
     Ok(Settings {
         project: &file.project,
         lean: &file.lean,
@@ -572,7 +591,7 @@ fn generate_settings<'a>(
         outputs,
         runtime_dir: args.runtime_dir,
         wasi_sdk: args.wasi_sdk,
-        report_writes: args.report_writes.map(|f| resolve_arg(&f)),
+        report_writes: args.report_writes.as_deref().map(resolve_arg).transpose()?,
         mode: if args.verify {
             generate::Mode::Verify
         } else if args.link {
