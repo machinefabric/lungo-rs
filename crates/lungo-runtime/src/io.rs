@@ -1552,16 +1552,30 @@ unsafe fn lock_error(decoding: ErrorDecoding, e: &std::io::Error) -> Obj {
     }
 }
 
-/// `lean_windows_get_next_transition`, with `round` turning the transition, in milliseconds,
-/// into whole seconds.
-unsafe fn next_transition(timezone: Obj, tm: u64, default_time: u8, round: fn(f64) -> f64) -> Obj {
+/// Up to Lean 4.32.2, the time of a transition ICU gives in milliseconds, truncated to whole
+/// seconds: ICU on Windows can give a transition at midnight as the last millisecond of the day
+/// before, which this puts a second before midnight.
+fn transition_seconds_v4_32_2(millis: f64) -> i64 {
+    (millis / 1000.0).trunc() as i64
+}
+
+/// From Lean 4.33.0, the time of a transition ICU gives in milliseconds, rounded up to whole
+/// seconds, so a transition at midnight given as the last millisecond of the day before is at
+/// midnight.
+fn transition_seconds(millis: f64) -> i64 {
+    (millis / 1000.0).ceil() as i64
+}
+
+/// `lean_windows_get_next_transition`, with `seconds` turning the transition, in milliseconds,
+/// into whole seconds as the program's release does.
+unsafe fn next_transition(timezone: Obj, tm: u64, default_time: u8, seconds: fn(f64) -> i64) -> Obj {
     #[cfg(windows)]
     unsafe {
-        icu::next_transition(lean_string_bytes(timezone), tm as i64, default_time != 0, round)
+        icu::next_transition(lean_string_bytes(timezone), tm as i64, default_time != 0, seconds)
     }
     #[cfg(not(windows))]
     unsafe {
-        let _ = (timezone, tm, default_time, round);
+        let _ = (timezone, tm, default_time, seconds);
         lean_io_result_mk_error(mk::invalid_argument(
             einval() as u32,
             lean_mk_string("failed to get timezone, its windows only."),
@@ -1806,13 +1820,13 @@ pub mod externs {
         /* Std.Time.Database.Windows.getNextTransition : @&String → Int64 → Bool → IO (Option (Int64 × TimeZone)) */
         /// The transition is rounded up to whole seconds.
         fn lean_windows_get_next_transition(timezone: b_obj, tm: u64, default_time: u8) -> obj since(4, 33, 0) {
-            next_transition(timezone, tm, default_time, f64::ceil)
+            next_transition(timezone, tm, default_time, transition_seconds)
         }
 
         /// Up to Lean 4.32.2, the transition is truncated to whole seconds.
         fn lean_windows_get_next_transition_v4_32_2(timezone: b_obj, tm: u64, default_time: u8) -> obj
             as lean_windows_get_next_transition until(4, 32, 2) {
-            next_transition(timezone, tm, default_time, f64::trunc)
+            next_transition(timezone, tm, default_time, transition_seconds_v4_32_2)
         }
 
         /* Std.Time.Database.Windows.getLocalTimeZoneIdentifierAt : Int64 → IO String */
@@ -2315,8 +2329,8 @@ mod icu {
         unsafe { lean_io_result_mk_error(mk::invalid_argument(einval() as u32, lean_mk_string(msg))) }
     }
 
-    /// `round` turns the transition, in milliseconds, into whole seconds.
-    pub unsafe fn next_transition(zone: &[u8], tm: i64, default_time: bool, round: fn(f64) -> f64) -> Obj {
+    /// `seconds` turns the transition, in milliseconds, into whole seconds.
+    pub unsafe fn next_transition(zone: &[u8], tm: i64, default_time: bool, seconds: fn(f64) -> i64) -> Obj {
         unsafe {
             let mut status = U_ZERO_ERROR;
             let mut tz_id = [0u16; 256];
@@ -2345,7 +2359,7 @@ mod icu {
                     ucal_close(cal);
                     return invalid("failed to get next transition");
                 }
-                t = round(next / 1000.0) as i64;
+                t = seconds(next);
             }
             let dst_offset = ucal_get(cal, UCAL_DST_OFFSET, &mut status);
             if failed(status) {
@@ -2800,5 +2814,32 @@ mod tests {
             assert_eq!(error_parts(e).0, "unsatisfied_constraints");
             lean_dec(e);
         }
+    }
+
+    /// TEST0412: the next time-zone transition, as ICU gives it in milliseconds, is truncated to
+    /// whole seconds for programs of Lean up to 4.32.2 and rounded up from 4.33.0, as
+    /// `lean_windows_get_next_transition` in Lean's src/runtime/io.cpp does in each (leanprover/lean4
+    /// #14269). ICU on Windows can give a transition at local midnight as the last millisecond of the
+    /// day before: Santiago's of 2 April 2023, at 03:00 UTC, so given, is a second early up to 4.32.2.
+    #[test]
+    fn test0412_next_transition_seconds_follow_the_release() {
+        use crate::registry::lookup;
+        use crate::releases::LeanVersion;
+        let symbol = "lean_windows_get_next_transition";
+        let serving = |v: LeanVersion| lookup(symbol, v).unwrap_or_else(|| panic!("no {symbol} for {v:?}")).function;
+        assert_eq!(serving(LeanVersion::new(4, 32, 0)), "lean_windows_get_next_transition_v4_32_2");
+        assert_eq!(serving(LeanVersion::new(4, 32, 2)), "lean_windows_get_next_transition_v4_32_2");
+        assert_eq!(serving(LeanVersion::new(4, 33, 0)), "lean_windows_get_next_transition");
+        assert_eq!(serving(LeanVersion::new(4, 35, 0)), "lean_windows_get_next_transition");
+
+        let last_millisecond_before = 1_680_404_399_999.0;
+        assert_eq!(transition_seconds_v4_32_2(last_millisecond_before), 1_680_404_399);
+        assert_eq!(transition_seconds(last_millisecond_before), 1_680_404_400);
+        // A transition in whole seconds is the same in every release.
+        assert_eq!(transition_seconds_v4_32_2(1_680_404_400_000.0), 1_680_404_400);
+        assert_eq!(transition_seconds(1_680_404_400_000.0), 1_680_404_400);
+        // Before 1970 truncation moves toward zero, a second later than rounding down would.
+        assert_eq!(transition_seconds_v4_32_2(-1_000.5), -1);
+        assert_eq!(transition_seconds(-1_000.5), -1);
     }
 }
