@@ -10,10 +10,12 @@ build of the release the project is pinned to:
   keep the `errno` (`lean_decode_io_error`, `lean_decode_uv_error`);
 - `String.Pos.Raw.extract` at a position beyond a machine word: up to 4.33.1 the whole string,
   from 4.34.0 out of bounds like any other position;
-- on Windows, the next time-zone transition: Windows gives a transition at midnight as the last
-  millisecond of the day before, which up to 4.32.2 is truncated to the second before midnight and
-  from 4.33.0 rounded up to midnight (`lean_windows_get_next_transition`); elsewhere every release
-  refuses it alike;
+- on Windows, the next time-zone transition, as Windows' ICU gives it: in whole seconds it is the
+  same in every release, and elsewhere every release refuses it alike. Up to 4.32.2 Lean truncates
+  ICU's milliseconds and from 4.33.0 rounds them up (`lean_windows_get_next_transition`), which
+  differs only where ICU gives a transition at midnight as the last millisecond of the day before;
+  the ICU 72.1 of Windows 11 gives these zones' transitions in whole seconds, so that boundary is
+  checked by lungo-runtime's TEST0411;
 - `Nat.pow` of zero to an exponent beyond a machine word: up to 4.34.1 an internal panic that
   ends the program, from 4.35.0 zero.
 
