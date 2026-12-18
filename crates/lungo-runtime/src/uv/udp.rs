@@ -19,6 +19,8 @@ enum ReadMode {
 
 struct Send {
     promise: Obj,
+    /// How the error of this send is decoded: as the release of the program that sent it.
+    errors: ErrorDecoding,
     data: Obj,
     to: Option<SocketAddr>,
 }
@@ -28,6 +30,9 @@ struct Inner {
     connected: bool,
     read: ReadMode,
     promise_read: Obj,
+    /// How the error of the pending read is decoded: as the release of the program that
+    /// requested it. Set with `promise_read`, and read only while it is pending.
+    read_errors: ErrorDecoding,
     byte_array: Obj,
     sends: VecDeque<Send>,
 }
@@ -164,7 +169,7 @@ unsafe fn do_read(udp: &Udp) {
                 if cap == 0 {
                     inner.byte_array = Obj::null();
                     lean_dec(ba);
-                    except_err(uv_error(UV_ENOBUFS, None))
+                    except_err(uv_error(inner.read_errors, UV_ENOBUFS, None))
                 } else {
                     let buf = std::slice::from_raw_parts_mut(lean_sarray_cptr(ba), cap);
                     let result = match inner.sock.as_ref() {
@@ -184,7 +189,7 @@ unsafe fn do_read(udp: &Udp) {
                         }
                         Err(e) => {
                             lean_dec(ba);
-                            except_err(uv_error(uv_code_of_io_error(&e), None))
+                            except_err(uv_error(inner.read_errors, uv_code_of_io_error(&e), None))
                         }
                     }
                 }
@@ -233,7 +238,7 @@ unsafe fn flush_sends(udp: &Udp) {
                 Err(e) => uv_code_of_io_error(&e),
             };
             let s = inner.sends.pop_front().expect("front send");
-            resolve_with_code(status, s.promise);
+            resolve_with_code(s.errors, status, s.promise);
             lean_dec(s.promise);
             lean_dec(s.data);
             lean_dec(udp.obj);
@@ -252,6 +257,7 @@ pub(crate) unsafe fn new() -> Obj {
                 connected: false,
                 read: ReadMode::None,
                 promise_read: Obj::null(),
+                read_errors: ErrorDecoding::Libuv,
                 byte_array: Obj::null(),
                 sends: VecDeque::new(),
             }),
@@ -265,27 +271,27 @@ pub(crate) unsafe fn new() -> Obj {
     }
 }
 
-unsafe fn unit_result(r: Result<(), i32>) -> Obj {
+unsafe fn unit_result(decoding: ErrorDecoding, r: Result<(), i32>) -> Obj {
     unsafe {
         match r {
             Ok(()) => lean_io_result_mk_ok(lean_box(0)),
-            Err(code) => uv_io_error(code),
+            Err(code) => uv_io_error(decoding, code),
         }
     }
 }
 
-pub(crate) unsafe fn bind(socket: Obj, addr: Obj) -> Obj {
+pub(crate) unsafe fn bind(decoding: ErrorDecoding, socket: Obj, addr: Obj) -> Obj {
     unsafe {
         let udp = get(socket);
         let addr = addr::socket_addr_of_lean(addr);
         let guard = reactor().lock();
         let r = udp_bind(udp.inner(), &addr, true);
         drop(guard);
-        unit_result(r)
+        unit_result(decoding, r)
     }
 }
 
-pub(crate) unsafe fn connect(socket: Obj, addr: Obj) -> Obj {
+pub(crate) unsafe fn connect(decoding: ErrorDecoding, socket: Obj, addr: Obj) -> Obj {
     unsafe {
         let udp = get(socket);
         let addr = addr::socket_addr_of_lean(addr);
@@ -301,17 +307,17 @@ pub(crate) unsafe fn connect(socket: Obj, addr: Obj) -> Obj {
             Ok(())
         })();
         drop(guard);
-        unit_result(r)
+        unit_result(decoding, r)
     }
 }
 
-pub(crate) unsafe fn send(socket: Obj, data: Obj, opt_addr: Obj) -> Obj {
+pub(crate) unsafe fn send(decoding: ErrorDecoding, socket: Obj, data: Obj, opt_addr: Obj) -> Obj {
     unsafe {
         let udp = get(socket);
         if lean_array_size(data) == 0 {
             lean_dec(data);
             let promise = new_promise();
-            resolve_with_code(0, promise);
+            resolve_with_code(decoding, 0, promise);
             return lean_io_result_mk_ok(promise);
         }
         lean_mark_mt(data);
@@ -332,7 +338,7 @@ pub(crate) unsafe fn send(socket: Obj, data: Obj, opt_addr: Obj) -> Obj {
                 Some(a) => maybe_deferred_bind(inner, Family::of(a), false)?,
                 None => {}
             }
-            inner.sends.push_back(Send { promise, data, to });
+            inner.sends.push_back(Send { promise, errors: decoding, data, to });
             Ok(())
         })();
         drop(guard);
@@ -346,24 +352,24 @@ pub(crate) unsafe fn send(socket: Obj, data: Obj, opt_addr: Obj) -> Obj {
                 lean_dec(promise);
                 lean_dec(socket);
                 lean_dec(data);
-                uv_io_error(code)
+                uv_io_error(decoding, code)
             }
         }
     }
 }
 
-unsafe fn start_read(socket: Obj, mode: ReadMode, size: u64) -> Obj {
+unsafe fn start_read(decoding: ErrorDecoding, socket: Obj, mode: ReadMode, size: u64) -> Obj {
     unsafe {
         let udp = get(socket);
         let guard = reactor().lock();
         let inner = udp.inner();
         if !inner.promise_read.is_null() {
             drop(guard);
-            return uv_io_error(UV_EALREADY);
+            return uv_io_error(decoding, UV_EALREADY);
         }
         if let Err(code) = maybe_deferred_bind(inner, Family::V4, false) {
             drop(guard);
-            return uv_io_error(code);
+            return uv_io_error(decoding, code);
         }
         let byte_array = if mode == ReadMode::Bytes {
             let cap = usize::try_from(size).unwrap_or_else(|_| lean_internal_panic_out_of_memory());
@@ -374,6 +380,7 @@ unsafe fn start_read(socket: Obj, mode: ReadMode, size: u64) -> Obj {
         let promise = new_promise();
         inner.byte_array = byte_array;
         inner.promise_read = promise;
+        inner.read_errors = decoding;
         inner.read = mode;
         lean_inc(promise);
         lean_inc(socket);
@@ -383,12 +390,12 @@ unsafe fn start_read(socket: Obj, mode: ReadMode, size: u64) -> Obj {
     }
 }
 
-pub(crate) unsafe fn recv(socket: Obj, size: u64) -> Obj {
-    unsafe { start_read(socket, ReadMode::Bytes, size) }
+pub(crate) unsafe fn recv(decoding: ErrorDecoding, socket: Obj, size: u64) -> Obj {
+    unsafe { start_read(decoding, socket, ReadMode::Bytes, size) }
 }
 
-pub(crate) unsafe fn wait_readable(socket: Obj) -> Obj {
-    unsafe { start_read(socket, ReadMode::Readable, 0) }
+pub(crate) unsafe fn wait_readable(decoding: ErrorDecoding, socket: Obj) -> Obj {
+    unsafe { start_read(decoding, socket, ReadMode::Readable, 0) }
 }
 
 pub(crate) unsafe fn cancel_recv(socket: Obj) -> Obj {
@@ -413,7 +420,7 @@ pub(crate) unsafe fn cancel_recv(socket: Obj) -> Obj {
     }
 }
 
-unsafe fn sock_name(socket: Obj, peer: bool) -> Obj {
+unsafe fn sock_name(decoding: ErrorDecoding, socket: Obj, peer: bool) -> Obj {
     unsafe {
         let udp = get(socket);
         let guard = reactor().lock();
@@ -427,21 +434,21 @@ unsafe fn sock_name(socket: Obj, peer: bool) -> Obj {
         drop(guard);
         match r {
             Ok(a) => lean_io_result_mk_ok(addr::lean_of_socket_addr(&a)),
-            Err(code) => uv_io_error(code),
+            Err(code) => uv_io_error(decoding, code),
         }
     }
 }
 
-pub(crate) unsafe fn getpeername(socket: Obj) -> Obj {
-    unsafe { sock_name(socket, true) }
+pub(crate) unsafe fn getpeername(decoding: ErrorDecoding, socket: Obj) -> Obj {
+    unsafe { sock_name(decoding, socket, true) }
 }
 
-pub(crate) unsafe fn getsockname(socket: Obj) -> Obj {
-    unsafe { sock_name(socket, false) }
+pub(crate) unsafe fn getsockname(decoding: ErrorDecoding, socket: Obj) -> Obj {
+    unsafe { sock_name(decoding, socket, false) }
 }
 
 /// `uv__setsockopt`: the IPv4 or IPv6 variant of an option, by the socket's family.
-unsafe fn with_socket(socket: Obj, f: impl FnOnce(&Sock) -> Result<(), i32>) -> Obj {
+unsafe fn with_socket(decoding: ErrorDecoding, socket: Obj, f: impl FnOnce(&Sock) -> Result<(), i32>) -> Obj {
     unsafe {
         let udp = get(socket);
         let guard = reactor().lock();
@@ -450,7 +457,7 @@ unsafe fn with_socket(socket: Obj, f: impl FnOnce(&Sock) -> Result<(), i32>) -> 
             Some(s) => f(s),
         };
         drop(guard);
-        unit_result(r)
+        unit_result(decoding, r)
     }
 }
 
@@ -459,29 +466,33 @@ fn set(sock: &Sock, v4: Opt, v6: Opt, value: i32) -> Result<(), i32> {
     sock.set_opt(opt, value).map_err(|e| uv_code_of_io_error(&e))
 }
 
-pub(crate) unsafe fn set_broadcast(socket: Obj, on: u8) -> Obj {
-    unsafe { with_socket(socket, |s| s.set_opt(Opt::Broadcast, (on != 0) as i32).map_err(|e| uv_code_of_io_error(&e))) }
-}
-
-pub(crate) unsafe fn set_multicast_loop(socket: Obj, on: u8) -> Obj {
-    unsafe { with_socket(socket, |s| set(s, Opt::MulticastLoop, Opt::Ipv6MulticastLoop, (on != 0) as i32)) }
-}
-
-pub(crate) unsafe fn set_multicast_ttl(socket: Obj, ttl: u32) -> Obj {
+pub(crate) unsafe fn set_broadcast(decoding: ErrorDecoding, socket: Obj, on: u8) -> Obj {
     unsafe {
-        if ttl > 255 {
-            return uv_io_error(UV_EINVAL);
-        }
-        with_socket(socket, |s| set(s, Opt::MulticastTtl, Opt::Ipv6MulticastHops, ttl as i32))
+        with_socket(decoding, socket, |s| {
+            s.set_opt(Opt::Broadcast, (on != 0) as i32).map_err(|e| uv_code_of_io_error(&e))
+        })
     }
 }
 
-pub(crate) unsafe fn set_ttl(socket: Obj, ttl: u32) -> Obj {
+pub(crate) unsafe fn set_multicast_loop(decoding: ErrorDecoding, socket: Obj, on: u8) -> Obj {
+    unsafe { with_socket(decoding, socket, |s| set(s, Opt::MulticastLoop, Opt::Ipv6MulticastLoop, (on != 0) as i32)) }
+}
+
+pub(crate) unsafe fn set_multicast_ttl(decoding: ErrorDecoding, socket: Obj, ttl: u32) -> Obj {
+    unsafe {
+        if ttl > 255 {
+            return uv_io_error(decoding, UV_EINVAL);
+        }
+        with_socket(decoding, socket, |s| set(s, Opt::MulticastTtl, Opt::Ipv6MulticastHops, ttl as i32))
+    }
+}
+
+pub(crate) unsafe fn set_ttl(decoding: ErrorDecoding, socket: Obj, ttl: u32) -> Obj {
     unsafe {
         if !(1..=255).contains(&ttl) {
-            return uv_io_error(UV_EINVAL);
+            return uv_io_error(decoding, UV_EINVAL);
         }
-        with_socket(socket, |s| set(s, Opt::Ttl, Opt::Ipv6UnicastHops, ttl as i32))
+        with_socket(decoding, socket, |s| set(s, Opt::Ttl, Opt::Ipv6UnicastHops, ttl as i32))
     }
 }
 
@@ -517,14 +528,20 @@ mod mcast {
 }
 
 /// `uv_udp_set_membership`: `membership` is `0` (leave) or `1` (join).
-pub(crate) unsafe fn set_membership(socket: Obj, multicast: Obj, interface: Obj, membership: u8) -> Obj {
+pub(crate) unsafe fn set_membership(
+    decoding: ErrorDecoding,
+    socket: Obj,
+    multicast: Obj,
+    interface: Obj,
+    membership: u8,
+) -> Obj {
     unsafe {
         let group = addr::ip_of_lean(multicast);
         let iface = if interface.is_scalar() { None } else { Some(addr::ip_of_lean(lean_ctor_get(interface, 0))) };
         let join = match membership {
             0 => false,
             1 => true,
-            _ => return uv_io_error(UV_EINVAL),
+            _ => return uv_io_error(decoding, UV_EINVAL),
         };
         let udp = get(socket);
         let guard = reactor().lock();
@@ -555,15 +572,15 @@ pub(crate) unsafe fn set_membership(socket: Obj, multicast: Obj, interface: Obj,
             result.map_err(|e| uv_code_of_io_error(&e))
         })();
         drop(guard);
-        unit_result(r)
+        unit_result(decoding, r)
     }
 }
 
 /// `uv_udp_set_multicast_interface`.
-pub(crate) unsafe fn set_multicast_interface(socket: Obj, interface: Obj) -> Obj {
+pub(crate) unsafe fn set_multicast_interface(decoding: ErrorDecoding, socket: Obj, interface: Obj) -> Obj {
     unsafe {
         let iface = addr::ip_of_lean(interface);
-        with_socket(socket, |s| {
+        with_socket(decoding, socket, |s| {
             let r = match iface {
                 IpAddr::V4(a) => s.set_raw(mcast::IPPROTO_IP, mcast::IP_MULTICAST_IF, &a.octets()),
                 // A Lean address has no zone: interface index 0 selects the default.

@@ -14,6 +14,7 @@
 
 use crate::object::*;
 use crate::registry::Unsupported;
+pub(crate) use crate::releases::ErrorDecoding;
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -310,8 +311,12 @@ unsafe fn required_fname(fname: Option<Obj>, class: &str) -> Obj {
 
 /// `decode_uv_error_impl`: classifies the libuv error `errnum` into an `IO.Error`, storing
 /// `posix_errnum` as its OS code and libuv's message as its details. `fname` is borrowed.
-pub(crate) unsafe fn decode_uv_error_impl(errnum: i32, posix_errnum: i32, fname: Option<Obj>) -> Obj {
+/// Releases decoding errors as [`ErrorDecoding::Errno`] do not classify `UV_ENOEXEC`.
+unsafe fn decode_uv_error_impl(decoding: ErrorDecoding, errnum: i32, posix_errnum: i32, fname: Option<Obj>) -> Obj {
     unsafe {
+        if errnum == uve::UV_ENOEXEC && decoding == ErrorDecoding::Errno {
+            return mk::other_error(posix_errnum as u32, lean_mk_string(crate::uv::uv_strerror(errnum)));
+        }
         let details = lean_mk_string(crate::uv::uv_strerror(errnum));
         let code = posix_errnum as u32;
         let file = |f: Option<Obj>| {
@@ -390,15 +395,138 @@ pub(crate) unsafe fn decode_uv_error_impl(errnum: i32, posix_errnum: i32, fname:
     }
 }
 
-/// `lean_decode_io_error`: an `IO.Error` for the C-runtime `errno` value `errnum`. `fname` is
-/// borrowed.
-pub(crate) unsafe fn decode_io_error(errnum: i32, fname: Option<Obj>) -> Obj {
-    unsafe { decode_uv_error_impl(uv_code_of_errno(errnum), errnum, fname) }
+/// `lean_decode_io_error`: an `IO.Error` for the C-runtime `errno` value `errnum`, decoded as
+/// `decoding` says. `fname` is borrowed.
+pub(crate) unsafe fn decode_io_error(decoding: ErrorDecoding, errnum: i32, fname: Option<Obj>) -> Obj {
+    unsafe {
+        match decoding {
+            ErrorDecoding::Libuv => decode_uv_error_impl(decoding, uv_code_of_errno(errnum), errnum, fname),
+            ErrorDecoding::Errno => decode_errno(errnum, fname),
+        }
+    }
 }
 
-/// `lean_decode_uv_error`: an `IO.Error` for the libuv error code `errnum`. `fname` is borrowed.
-pub(crate) unsafe fn decode_uv_error(errnum: i32, fname: Option<Obj>) -> Obj {
-    unsafe { decode_uv_error_impl(errnum, -errnum, fname) }
+/// `lean_decode_uv_error`: an `IO.Error` for the libuv error code `errnum`, decoded as `decoding`
+/// says: its OS code is the `errno` the code stands for, or up to 4.33.1 the libuv code itself.
+/// `fname` is borrowed.
+pub(crate) unsafe fn decode_uv_error(decoding: ErrorDecoding, errnum: i32, fname: Option<Obj>) -> Obj {
+    let code = match decoding {
+        ErrorDecoding::Libuv => -errnum,
+        ErrorDecoding::Errno => errnum,
+    };
+    unsafe { decode_uv_error_impl(decoding, errnum, code, fname) }
+}
+
+/// The C library's message for the C-runtime `errno` value `errnum` (`strerror`).
+fn strerror(errnum: i32) -> String {
+    // SAFETY: `strerror` returns a NUL-terminated message, which is copied before any other call
+    // can replace it.
+    unsafe {
+        let p = libc::strerror(errnum);
+        if p.is_null() {
+            lean_internal_panic(&format!("strerror({errnum}) returned no message"));
+        }
+        std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+    }
+}
+
+/// `lean_decode_io_error` of Lean 4.32.0 to 4.33.1: classifies the C-runtime `errno` value
+/// `errnum` by its value, with the C library's message as its details. `fname` is borrowed.
+unsafe fn decode_errno(errnum: i32, fname: Option<Obj>) -> Obj {
+    use errno as e;
+    unsafe {
+        let details = lean_mk_string(&strerror(errnum));
+        let code = errnum as u32;
+        let file = |f: Option<Obj>| {
+            f.inspect(|&f| {
+                lean_inc(f);
+            })
+        };
+        match errnum {
+            e::EINTR => mk::interrupted(required_fname(fname, "interrupted"), code, details),
+            e::ELOOP
+            | e::ENAMETOOLONG
+            | e::EDESTADDRREQ
+            | e::EBADF
+            | e::EDOM
+            | e::EINVAL
+            | e::EILSEQ
+            | e::ENOEXEC
+            | e::ENOTCONN
+            | e::ENOTSOCK => match file(fname) {
+                None => mk::invalid_argument(code, details),
+                Some(f) => mk::invalid_argument_file(f, code, details),
+            },
+            #[cfg(not(target_os = "wasi"))]
+            e::ENOSTR => match file(fname) {
+                None => mk::invalid_argument(code, details),
+                Some(f) => mk::invalid_argument_file(f, code, details),
+            },
+            e::ENOENT => mk::no_file_or_directory(required_fname(fname, "noFileOrDirectory"), code, details),
+            e::EACCES | e::EROFS | e::ECONNABORTED | e::EFBIG | e::EPERM => match file(fname) {
+                None => mk::permission_denied(code, details),
+                Some(f) => mk::permission_denied_file(f, code, details),
+            },
+            e::EMFILE
+            | e::ENFILE
+            | e::ENOSPC
+            | e::E2BIG
+            | e::EAGAIN
+            | e::EMLINK
+            | e::EMSGSIZE
+            | e::ENOBUFS
+            | e::ENOLCK
+            | e::ENOMEM => match file(fname) {
+                None => mk::resource_exhausted(code, details),
+                Some(f) => mk::resource_exhausted_file(f, code, details),
+            },
+            #[cfg(not(target_os = "wasi"))]
+            e::ENOSR => match file(fname) {
+                None => mk::resource_exhausted(code, details),
+                Some(f) => mk::resource_exhausted_file(f, code, details),
+            },
+            e::EISDIR | e::EBADMSG | e::ENOTDIR => match file(fname) {
+                None => mk::inappropriate_type(code, details),
+                Some(f) => mk::inappropriate_type_file(f, code, details),
+            },
+            e::ENXIO | e::EHOSTUNREACH | e::ENETUNREACH | e::ECHILD | e::ECONNREFUSED | e::ENOMSG | e::ESRCH => {
+                match file(fname) {
+                    None => mk::no_such_thing(code, details),
+                    Some(f) => mk::no_such_thing_file(f, code, details),
+                }
+            }
+            #[cfg(not(target_os = "wasi"))]
+            e::ENODATA => match file(fname) {
+                None => mk::no_such_thing(code, details),
+                Some(f) => mk::no_such_thing_file(f, code, details),
+            },
+            e::EEXIST | e::EINPROGRESS | e::EISCONN => match file(fname) {
+                None => mk::already_exists(code, details),
+                Some(f) => mk::already_exists_file(f, code, details),
+            },
+            e::EIO => mk::hardware_fault(code, details),
+            e::ENOTEMPTY => mk::unsatisfied_constraints(code, details),
+            e::ENOTTY => mk::illegal_operation(code, details),
+            e::ECONNRESET | e::EIDRM | e::ENETDOWN | e::ENETRESET | e::ENOLINK | e::EPIPE => {
+                mk::resource_vanished(code, details)
+            }
+            e::EPROTO | e::EPROTONOSUPPORT | e::EPROTOTYPE => mk::protocol_error(code, details),
+            e::ETIMEDOUT => mk::time_expired(code, details),
+            #[cfg(not(target_os = "wasi"))]
+            e::ETIME => mk::time_expired(code, details),
+            e::EADDRINUSE | e::EBUSY | e::EDEADLK | e::ETXTBSY => mk::resource_busy(code, details),
+            e::EADDRNOTAVAIL
+            | e::EAFNOSUPPORT
+            | e::ENODEV
+            | e::ENOPROTOOPT
+            | e::ENOSYS
+            | e::EOPNOTSUPP
+            | e::ERANGE
+            | e::ESPIPE
+            | e::EXDEV => mk::unsupported_operation(code, details),
+            _ => mk::other_error(code, details),
+        }
+    }
 }
 
 /// The C-runtime `errno` value corresponding to an operating-system error reported by the Rust
@@ -442,10 +570,10 @@ pub(crate) fn uv_code_of_io_error(e: &std::io::Error) -> i32 {
 /// An `IO.Error` for an operating-system error of a C-runtime call, with an optional file
 /// name.
 #[cfg(unix)]
-pub(crate) fn io_error_from_std(e: &std::io::Error, fname: Option<&str>) -> Obj {
+pub(crate) fn io_error_from_std(decoding: ErrorDecoding, e: &std::io::Error, fname: Option<&str>) -> Obj {
     unsafe {
         let f = fname.map(lean_mk_string);
-        let r = decode_io_error(errno_of(e), f);
+        let r = decode_io_error(decoding, errno_of(e), f);
         if let Some(f) = f {
             lean_dec(f);
         }
@@ -458,12 +586,12 @@ pub(crate) unsafe fn io_result_mk_user_error(msg: &str) -> Obj {
     unsafe { lean_io_result_mk_error(mk::user_error(lean_mk_string(msg))) }
 }
 
-unsafe fn io_error_result(e: &std::io::Error, fname: Option<Obj>) -> Obj {
-    unsafe { lean_io_result_mk_error(decode_io_error(errno_of(e), fname)) }
+unsafe fn io_error_result(decoding: ErrorDecoding, e: &std::io::Error, fname: Option<Obj>) -> Obj {
+    unsafe { lean_io_result_mk_error(decode_io_error(decoding, errno_of(e), fname)) }
 }
 
-unsafe fn uv_error_result(e: &std::io::Error, fname: Option<Obj>) -> Obj {
-    unsafe { lean_io_result_mk_error(decode_uv_error(uv_code_of_io_error(e), fname)) }
+unsafe fn uv_error_result(decoding: ErrorDecoding, e: &std::io::Error, fname: Option<Obj>) -> Obj {
+    unsafe { lean_io_result_mk_error(decode_uv_error(decoding, uv_code_of_io_error(e), fname)) }
 }
 
 unsafe fn io_ok_unit() -> Obj {
@@ -980,6 +1108,29 @@ pub fn flush_stdio() {
     }
 }
 
+/// Flushes the buffered output of every open handle as an internal panic ends the process, as
+/// C's `exit` does after Lean's runtime reports one. A handle locked at that moment, by the
+/// operation the panic interrupted or by another thread, is left as it is: waiting for it could
+/// wait forever.
+pub(crate) fn flush_stdio_on_panic() {
+    use std::sync::TryLockError;
+    let handles: Vec<Arc<Handle>> = match OPEN_HANDLES.try_lock() {
+        Ok(open) => open.iter().filter_map(Weak::upgrade).collect(),
+        Err(TryLockError::Poisoned(p)) => p.into_inner().iter().filter_map(Weak::upgrade).collect(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    for handle in handles {
+        let state = match handle.state.try_lock() {
+            Ok(g) => Some(g),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut state) = state {
+            let _ = state.flush_writes();
+        }
+    }
+}
+
 /// Flushes the buffered output of every open handle in a child process between `fork` and
 /// `exec`. Lean's runtime ends a child that cannot run its program with C's `exit`, which
 /// flushes the `FILE` buffers the child inherited, so output the parent had buffered is written
@@ -1147,12 +1298,12 @@ fn uv_os_tmpdir() -> Result<String, i32> {
 }
 
 /// The temporary-file template Lean's runtime builds: `<tmpdir>/tmp.XXXXXXXX`.
-unsafe fn temp_template() -> Result<String, Obj> {
+unsafe fn temp_template(decoding: ErrorDecoding) -> Result<String, Obj> {
     match uv_os_tmpdir() {
-        Err(code) => Err(unsafe { lean_io_result_mk_error(decode_uv_error(code, None)) }),
+        Err(code) => Err(unsafe { lean_io_result_mk_error(decode_uv_error(decoding, code, None)) }),
         Ok(dir) if dir.is_empty() => unsafe {
             let empty = lean_mk_string("");
-            let e = decode_uv_error(uve::UV_ENOENT, Some(empty));
+            let e = decode_uv_error(decoding, uve::UV_ENOENT, Some(empty));
             lean_dec(empty);
             Err(lean_io_result_mk_error(e))
         },
@@ -1358,7 +1509,7 @@ fn stat_path(path: &str) -> std::io::Result<Stat> {
     })
 }
 
-unsafe fn metadata_impl(filename: Obj, follow: bool) -> Obj {
+unsafe fn metadata_impl(decoding: ErrorDecoding, filename: Obj, follow: bool) -> Obj {
     unsafe {
         let Some(path) = path_arg(filename) else { return embedded_nul_error(filename) };
         #[cfg(unix)]
@@ -1372,7 +1523,7 @@ unsafe fn metadata_impl(filename: Obj, follow: bool) -> Obj {
         };
         match r {
             Ok(st) => metadata_obj(&st),
-            Err(e) => uv_error_result(&e, Some(filename)),
+            Err(e) => uv_error_result(decoding, &e, Some(filename)),
         }
     }
 }
@@ -1389,14 +1540,32 @@ fn last_error_code(e: &std::io::Error) -> String {
 
 /// Reports an error of a handle operation that Lean's runtime reports via `decode_io_error` on
 /// Unix and as the numeric Windows error code on Windows.
-unsafe fn lock_error(e: &std::io::Error) -> Obj {
+unsafe fn lock_error(decoding: ErrorDecoding, e: &std::io::Error) -> Obj {
     #[cfg(any(unix, target_os = "wasi"))]
     {
-        unsafe { io_error_result(e, None) }
+        unsafe { io_error_result(decoding, e, None) }
     }
     #[cfg(windows)]
     {
+        let _ = decoding;
         unsafe { io_result_mk_user_error(&last_error_code(e)) }
+    }
+}
+
+/// `lean_windows_get_next_transition`, with `round` turning the transition, in milliseconds,
+/// into whole seconds.
+unsafe fn next_transition(timezone: Obj, tm: u64, default_time: u8, round: fn(f64) -> f64) -> Obj {
+    #[cfg(windows)]
+    unsafe {
+        icu::next_transition(lean_string_bytes(timezone), tm as i64, default_time != 0, round)
+    }
+    #[cfg(not(windows))]
+    unsafe {
+        let _ = (timezone, tm, default_time, round);
+        lean_io_result_mk_error(mk::invalid_argument(
+            einval() as u32,
+            lean_mk_string("failed to get timezone, its windows only."),
+        ))
     }
 }
 
@@ -1409,7 +1578,7 @@ pub mod externs {
         }
 
         /* IO.setAccessRights (filename : @& String) (mode : UInt32) : IO Unit */
-        fn lean_chmod(filename: b_obj, mode: u32) -> obj {
+        fn lean_chmod(filename: b_obj, mode: u32) -> obj io_errors(errors) {
             let Some(path) = path_arg(filename) else { return embedded_nul_error(filename) };
             #[cfg(unix)]
             let r = {
@@ -1433,12 +1602,12 @@ pub mod externs {
             };
             match r {
                 Ok(()) => io_ok_unit(),
-                Err(e) => io_error_result(&e, Some(filename)),
+                Err(e) => io_error_result(errors, &e, Some(filename)),
             }
         }
 
         /* Handle.mk (filename : @& String) (mode : FS.Mode) : IO Handle */
-        fn lean_io_prim_handle_mk(filename: b_obj, mode: u8) -> obj {
+        fn lean_io_prim_handle_mk(filename: b_obj, mode: u8) -> obj io_errors(errors) {
             let mut opts = std::fs::OpenOptions::new();
             let (readable, writable) = match mode {
                 0 => { opts.read(true); (true, false) }
@@ -1458,35 +1627,35 @@ pub mod externs {
                 Ok(f) => lean_io_result_mk_ok(wrap_handle(Handle::new(
                     Device::Owned(f), readable, writable, Buffering::Full, None,
                 ))),
-                Err(e) => io_error_result(&e, Some(filename)),
+                Err(e) => io_error_result(errors, &e, Some(filename)),
             }
         }
 
         /* Handle.lock : (@& Handle) → (exclusive : Bool) → IO Unit */
-        fn lean_io_prim_handle_lock(h: b_obj, exclusive: u8) -> obj {
+        fn lean_io_prim_handle_lock(h: b_obj, exclusive: u8) -> obj io_errors(errors) {
             let mut s = handle_of(h).lock();
             let f = s.device.file();
             let r = if exclusive != 0 { f.lock() } else { f.lock_shared() };
             match r {
                 Ok(()) => io_ok_unit(),
-                Err(e) => lock_error(&e),
+                Err(e) => lock_error(errors, &e),
             }
         }
 
         /* Handle.tryLock : (@& Handle) → (exclusive : Bool) → IO Bool */
-        fn lean_io_prim_handle_try_lock(h: b_obj, exclusive: u8) -> obj {
+        fn lean_io_prim_handle_try_lock(h: b_obj, exclusive: u8) -> obj io_errors(errors) {
             let mut s = handle_of(h).lock();
             let f = s.device.file();
             let r = if exclusive != 0 { f.try_lock() } else { f.try_lock_shared() };
             match r {
                 Ok(()) => lean_io_result_mk_ok(lean_box(1)),
                 Err(std::fs::TryLockError::WouldBlock) => lean_io_result_mk_ok(lean_box(0)),
-                Err(std::fs::TryLockError::Error(e)) => lock_error(&e),
+                Err(std::fs::TryLockError::Error(e)) => lock_error(errors, &e),
             }
         }
 
         /* Handle.unlock : (@& Handle) → IO Unit */
-        fn lean_io_prim_handle_unlock(h: b_obj) -> obj {
+        fn lean_io_prim_handle_unlock(h: b_obj) -> obj io_errors(errors) {
             let mut s = handle_of(h).lock();
             match s.device.file().unlock() {
                 Ok(()) => io_ok_unit(),
@@ -1495,7 +1664,7 @@ pub mod externs {
                     // For consistency with Unix.
                     io_ok_unit()
                 }
-                Err(e) => lock_error(&e),
+                Err(e) => lock_error(errors, &e),
             }
         }
 
@@ -1506,37 +1675,37 @@ pub mod externs {
         }
 
         /* Handle.flush : (@& Handle) → IO Unit */
-        fn lean_io_prim_handle_flush(h: b_obj) -> obj {
+        fn lean_io_prim_handle_flush(h: b_obj) -> obj io_errors(errors) {
             let mut s = handle_of(h).lock();
             match s.flush_writes().and_then(|()| s.device.file().flush()) {
                 Ok(()) => io_ok_unit(),
-                Err(e) => io_error_result(&e, None),
+                Err(e) => io_error_result(errors, &e, None),
             }
         }
 
         /* Handle.rewind : (@& Handle) → IO Unit */
-        fn lean_io_prim_handle_rewind(h: b_obj) -> obj {
+        fn lean_io_prim_handle_rewind(h: b_obj) -> obj io_errors(errors) {
             let mut s = handle_of(h).lock();
             match s.seek_start() {
                 Ok(()) => io_ok_unit(),
-                Err(e) => io_error_result(&e, None),
+                Err(e) => io_error_result(errors, &e, None),
             }
         }
 
         /* Handle.truncate : (@& Handle) → IO Unit */
-        fn lean_io_prim_handle_truncate(h: b_obj) -> obj {
+        fn lean_io_prim_handle_truncate(h: b_obj) -> obj io_errors(errors) {
             let mut s = handle_of(h).lock();
             let r = s.position().and_then(|pos| s.device.file().set_len(pos));
             match r {
                 Ok(()) => io_ok_unit(),
-                Err(e) => io_error_result(&e, None),
+                Err(e) => io_error_result(errors, &e, None),
             }
         }
 
         /* Handle.read : (@& Handle) → USize → IO ByteArray */
-        fn lean_io_prim_handle_read(h: b_obj, nbytes: usize) -> obj {
+        fn lean_io_prim_handle_read(h: b_obj, nbytes: usize) -> obj io_errors(errors) {
             if nbytes > isize::MAX as usize - 64 {
-                return lean_io_result_mk_error(decode_io_error(errno::ENOMEM, None));
+                return lean_io_result_mk_error(decode_io_error(errors, errno::ENOMEM, None));
             }
             let res = lean_alloc_sarray(1, 0, nbytes);
             if nbytes == 0 {
@@ -1554,39 +1723,39 @@ pub mod externs {
                 lean_io_result_mk_ok(res)
             } else {
                 lean_dec(res);
-                io_error_result(&err.expect("read error"), None)
+                io_error_result(errors, &err.expect("read error"), None)
             }
         }
 
         /* Handle.write : (@& Handle) → (@& ByteArray) → IO Unit */
-        fn lean_io_prim_handle_write(h: b_obj, buf: b_obj) -> obj {
+        fn lean_io_prim_handle_write(h: b_obj, buf: b_obj) -> obj io_errors(errors) {
             let data = std::slice::from_raw_parts(lean_sarray_cptr(buf), lean_sarray_size(buf));
             match handle_of(h).lock().write(data) {
                 Ok(()) => io_ok_unit(),
-                Err(e) => io_error_result(&e, None),
+                Err(e) => io_error_result(errors, &e, None),
             }
         }
 
         /* Handle.getLine : (@& Handle) → IO String */
-        fn lean_io_prim_handle_get_line(h: b_obj) -> obj {
+        fn lean_io_prim_handle_get_line(h: b_obj) -> obj io_errors(errors) {
             let mut s = handle_of(h).lock();
             match s.get_line() {
                 Ok(line) => {
                     if let Some(errnum) = s.error {
                         // The stream's error indicator was set by an earlier failed operation.
-                        return lean_io_result_mk_error(decode_io_error(errnum, None));
+                        return lean_io_result_mk_error(decode_io_error(errors, errnum, None));
                     }
                     lean_io_result_mk_ok(lean_mk_string_from_bytes(&line))
                 }
-                Err(e) => io_error_result(&e, None),
+                Err(e) => io_error_result(errors, &e, None),
             }
         }
 
         /* Handle.putStr : (@& Handle) → (@& String) → IO Unit */
-        fn lean_io_prim_handle_put_str(h: b_obj, s: b_obj) -> obj {
+        fn lean_io_prim_handle_put_str(h: b_obj, s: b_obj) -> obj io_errors(errors) {
             match handle_of(h).lock().write(lean_string_bytes(s)) {
                 Ok(()) => io_ok_unit(),
-                Err(e) => io_error_result(&e, None),
+                Err(e) => io_error_result(errors, &e, None),
             }
         }
 
@@ -1635,19 +1804,15 @@ pub mod externs {
         }
 
         /* Std.Time.Database.Windows.getNextTransition : @&String → Int64 → Bool → IO (Option (Int64 × TimeZone)) */
-        fn lean_windows_get_next_transition(timezone: b_obj, tm: u64, default_time: u8) -> obj {
-            #[cfg(windows)]
-            {
-                icu::next_transition(lean_string_bytes(timezone), tm as i64, default_time != 0)
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = (timezone, tm, default_time);
-                lean_io_result_mk_error(mk::invalid_argument(
-                    einval() as u32,
-                    lean_mk_string("failed to get timezone, its windows only."),
-                ))
-            }
+        /// The transition is rounded up to whole seconds.
+        fn lean_windows_get_next_transition(timezone: b_obj, tm: u64, default_time: u8) -> obj since(4, 33, 0) {
+            next_transition(timezone, tm, default_time, f64::ceil)
+        }
+
+        /// Up to Lean 4.32.2, the transition is truncated to whole seconds.
+        fn lean_windows_get_next_transition_v4_32_2(timezone: b_obj, tm: u64, default_time: u8) -> obj
+            as lean_windows_get_next_transition until(4, 32, 2) {
+            next_transition(timezone, tm, default_time, f64::trunc)
         }
 
         /* Std.Time.Database.Windows.getLocalTimeZoneIdentifierAt : Int64 → IO String */
@@ -1677,7 +1842,7 @@ pub mod externs {
         }
 
         /* getRandomBytes (nBytes : USize) : IO ByteArray */
-        fn lean_io_get_random_bytes(nbytes: usize) -> obj {
+        fn lean_io_get_random_bytes(nbytes: usize) -> obj io_errors(errors) {
             if nbytes == 0 {
                 return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
             }
@@ -1686,13 +1851,13 @@ pub mod externs {
                 Ok(f) => f,
                 Err(e) => {
                     let name = lean_mk_string("/dev/urandom");
-                    let r = io_error_result(&e, Some(name));
+                    let r = io_error_result(errors, &e, Some(name));
                     lean_dec(name);
                     return r;
                 }
             };
             if nbytes > isize::MAX as usize - 64 {
-                return lean_io_result_mk_error(decode_io_error(errno::ENOMEM, None));
+                return lean_io_result_mk_error(decode_io_error(errors, errno::ENOMEM, None));
             }
             let res = lean_alloc_sarray(1, 0, nbytes);
             let out = std::slice::from_raw_parts_mut(lean_sarray_cptr(res), nbytes);
@@ -1705,7 +1870,7 @@ pub mod externs {
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                         Err(e) => {
                             lean_dec(res);
-                            return io_error_result(&e, None);
+                            return io_error_result(errors, &e, None);
                         }
                     }
                 }
@@ -1723,7 +1888,7 @@ pub mod externs {
                 if let Err(e) = getrandom::fill(out) {
                     lean_dec(res);
                     return match e.raw_os_error() {
-                        Some(errnum) => lean_io_result_mk_error(decode_io_error(errnum, None)),
+                        Some(errnum) => lean_io_result_mk_error(decode_io_error(errors, errnum, None)),
                         None => io_result_mk_user_error(&format!("random_get failed: {e}")),
                     };
                 }
@@ -1784,7 +1949,10 @@ pub mod externs {
         }
 
         /* realPath (fname : FilePath) : IO FilePath */
-        fn lean_io_realpath(filename: obj) -> obj {
+        fn lean_io_realpath(filename: obj) -> obj io_errors(errors) {
+            // Only WASI decodes the failure; elsewhere it is `noFileOrDirectory`, as in Lean.
+            #[cfg(not(target_os = "wasi"))]
+            let _ = errors;
             let Some(path) = path_arg(filename) else {
                 let r = embedded_nul_error(filename);
                 lean_dec(filename);
@@ -1800,7 +1968,7 @@ pub mod externs {
                         lean_io_result_mk_ok(s)
                     }
                     Err(e) => {
-                        let r = io_error_result(&e, Some(filename));
+                        let r = io_error_result(errors, &e, Some(filename));
                         lean_dec(filename);
                         r
                     }
@@ -1849,11 +2017,11 @@ pub mod externs {
         }
 
         /* readDir : @& FilePath → IO (Array DirEntry) */
-        fn lean_io_read_dir(dirname: b_obj) -> obj {
+        fn lean_io_read_dir(dirname: b_obj) -> obj io_errors(errors) {
             let Some(path) = path_arg(dirname) else { return embedded_nul_error(dirname) };
             let entries = match std::fs::read_dir(path) {
                 Ok(it) => it,
-                Err(e) => return io_error_result(&e, Some(dirname)),
+                Err(e) => return io_error_result(errors, &e, Some(dirname)),
             };
             let mut items: Vec<Obj> = Vec::new();
             for entry in entries {
@@ -1878,17 +2046,17 @@ pub mod externs {
         }
 
         /* metadata : @& FilePath → IO IO.FS.Metadata */
-        fn lean_io_metadata(filename: b_obj) -> obj {
-            metadata_impl(filename, true)
+        fn lean_io_metadata(filename: b_obj) -> obj io_errors(errors) {
+            metadata_impl(errors, filename, true)
         }
 
         /* symlinkMetadata : @& FilePath → IO IO.FS.Metadata */
-        fn lean_io_symlink_metadata(filename: b_obj) -> obj {
-            metadata_impl(filename, false)
+        fn lean_io_symlink_metadata(filename: b_obj) -> obj io_errors(errors) {
+            metadata_impl(errors, filename, false)
         }
 
         /* createDir : @& FilePath → IO Unit */
-        fn lean_io_create_dir(p: b_obj) -> obj {
+        fn lean_io_create_dir(p: b_obj) -> obj io_errors(errors) {
             let Some(path) = path_arg(p) else { return embedded_nul_error(p) };
             #[cfg_attr(not(unix), allow(unused_mut))]
             let mut b = std::fs::DirBuilder::new();
@@ -1899,21 +2067,24 @@ pub mod externs {
             }
             match b.create(path) {
                 Ok(()) => io_ok_unit(),
-                Err(e) => io_error_result(&e, Some(p)),
+                Err(e) => io_error_result(errors, &e, Some(p)),
             }
         }
 
         /* removeDir : @& FilePath → IO Unit */
-        fn lean_io_remove_dir(p: b_obj) -> obj {
+        fn lean_io_remove_dir(p: b_obj) -> obj io_errors(errors) {
             let Some(path) = path_arg(p) else { return embedded_nul_error(p) };
             match std::fs::remove_dir(path) {
                 Ok(()) => io_ok_unit(),
-                Err(e) => io_error_result(&e, Some(p)),
+                Err(e) => io_error_result(errors, &e, Some(p)),
             }
         }
 
         /* rename (old new : @& FilePath) : IO Unit */
-        fn lean_io_rename(from: b_obj, to: b_obj) -> obj {
+        fn lean_io_rename(from: b_obj, to: b_obj) -> obj io_errors(errors) {
+            // Windows reports the failure as a user error, as Lean does, without decoding it.
+            #[cfg(windows)]
+            let _ = errors;
             let Some(from_path) = path_arg(from) else { return embedded_nul_error(from) };
             let Some(to_path) = path_arg(to) else { return embedded_nul_error(to) };
             match std::fs::rename(from_path, to_path) {
@@ -1921,7 +2092,7 @@ pub mod externs {
                 #[cfg(any(unix, target_os = "wasi"))]
                 Err(e) => {
                     let both = lean_mk_string(&format!("{from_path} and/or {to_path}"));
-                    let r = io_error_result(&e, Some(both));
+                    let r = io_error_result(errors, &e, Some(both));
                     lean_dec(both);
                     r
                 }
@@ -1934,23 +2105,23 @@ pub mod externs {
         }
 
         /* hardLink (orig link : @& FilePath) : IO Unit */
-        fn lean_io_hard_link(orig: b_obj, link: b_obj) -> obj {
+        fn lean_io_hard_link(orig: b_obj, link: b_obj) -> obj io_errors(errors) {
             let Some(orig_path) = path_arg(orig) else { return embedded_nul_error(orig) };
             let Some(link_path) = path_arg(link) else { return embedded_nul_error(link) };
             match std::fs::hard_link(orig_path, link_path) {
                 Ok(()) => io_ok_unit(),
-                Err(e) => uv_error_result(&e, Some(orig)),
+                Err(e) => uv_error_result(errors, &e, Some(orig)),
             }
         }
 
         /* createTempFile : IO (Handle × FilePath) */
-        fn lean_io_create_tempfile() -> obj {
-            let template = match temp_template() {
+        fn lean_io_create_tempfile() -> obj io_errors(errors) {
+            let template = match temp_template(errors) {
                 Ok(t) => t,
                 Err(r) => return r,
             };
             match mkstemp(&template) {
-                Err(code) => lean_io_result_mk_error(decode_uv_error(code, None)),
+                Err(code) => lean_io_result_mk_error(decode_uv_error(errors, code, None)),
                 Ok((path, file)) => {
                     let h = wrap_handle(Handle::new(Device::Owned(file), true, true, Buffering::Full, None));
                     let pair = lean_alloc_ctor(0, 2, 0);
@@ -1962,19 +2133,19 @@ pub mod externs {
         }
 
         /* createTempDir : IO FilePath */
-        fn lean_io_create_tempdir() -> obj {
-            let template = match temp_template() {
+        fn lean_io_create_tempdir() -> obj io_errors(errors) {
+            let template = match temp_template(errors) {
                 Ok(t) => t,
                 Err(r) => return r,
             };
             match mkdtemp(&template) {
-                Err(code) => lean_io_result_mk_error(decode_uv_error(code, None)),
+                Err(code) => lean_io_result_mk_error(decode_uv_error(errors, code, None)),
                 Ok(path) => lean_io_result_mk_ok(lean_mk_string(&path)),
             }
         }
 
         /* removeFile : @& FilePath → IO Unit */
-        fn lean_io_remove_file(filename: b_obj) -> obj {
+        fn lean_io_remove_file(filename: b_obj) -> obj io_errors(errors) {
             let Some(path) = path_arg(filename) else { return embedded_nul_error(filename) };
             let r = std::fs::remove_file(path);
             #[cfg(windows)]
@@ -1996,7 +2167,7 @@ pub mod externs {
             };
             match r {
                 Ok(()) => io_ok_unit(),
-                Err(e) => uv_error_result(&e, Some(filename)),
+                Err(e) => uv_error_result(errors, &e, Some(filename)),
             }
         }
 
@@ -2144,7 +2315,8 @@ mod icu {
         unsafe { lean_io_result_mk_error(mk::invalid_argument(einval() as u32, lean_mk_string(msg))) }
     }
 
-    pub unsafe fn next_transition(zone: &[u8], tm: i64, default_time: bool) -> Obj {
+    /// `round` turns the transition, in milliseconds, into whole seconds.
+    pub unsafe fn next_transition(zone: &[u8], tm: i64, default_time: bool, round: fn(f64) -> f64) -> Obj {
         unsafe {
             let mut status = U_ZERO_ERROR;
             let mut tz_id = [0u16; 256];
@@ -2173,8 +2345,7 @@ mod icu {
                     ucal_close(cal);
                     return invalid("failed to get next transition");
                 }
-                // Round up to whole seconds, as Lean's runtime does.
-                t = (next / 1000.0).ceil() as i64;
+                t = round(next / 1000.0) as i64;
             }
             let dst_offset = ucal_get(cal, UCAL_DST_OFFSET, &mut status);
             if failed(status) {
@@ -2622,10 +2793,10 @@ mod tests {
     fn test0189_uv_messages_and_classification() {
         crate::exports::recording::install();
         unsafe {
-            let e = decode_uv_error(uve::UV_ETIMEDOUT, None);
+            let e = decode_uv_error(ErrorDecoding::Libuv, uve::UV_ETIMEDOUT, None);
             assert_eq!(error_parts(e).0, "time_expired");
             lean_dec(e);
-            let e = decode_io_error(errno::ENOTEMPTY, None);
+            let e = decode_io_error(ErrorDecoding::Libuv, errno::ENOTEMPTY, None);
             assert_eq!(error_parts(e).0, "unsatisfied_constraints");
             lean_dec(e);
         }

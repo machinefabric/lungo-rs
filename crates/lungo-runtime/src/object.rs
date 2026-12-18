@@ -1227,6 +1227,8 @@ pub fn lean_internal_panic(msg: &str) -> ! {
     if std::env::var_os("LEAN_ABORT_ON_PANIC").is_some() {
         std::process::abort();
     }
+    // Lean's runtime ends with C's `exit`, which writes out what the program had buffered.
+    crate::io::flush_stdio_on_panic();
     std::process::exit(1)
 }
 

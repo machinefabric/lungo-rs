@@ -56,7 +56,10 @@ pub fn c_type(ty: Ty) -> &'static str {
 
 /// The C symbol of the runtime primitive whose function is `function` ([`registry::Intrinsic::function`]).
 pub fn primitive_symbol(function: &str) -> String {
-    format!("lungo_{function}")
+    match function.split_once("::") {
+        Some((instance, name)) => format!("lungo_{name}_{instance}"),
+        None => format!("lungo_{function}"),
+    }
 }
 
 /// One declaration per runtime primitive, sorted by function: the generated section of

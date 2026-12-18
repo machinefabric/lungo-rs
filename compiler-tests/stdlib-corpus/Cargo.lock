@@ -162,7 +162,7 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "lungo"
-version = "0.25.1243"
+version = "1.133.0"
 dependencies = [
  "lungo-runtime",
  "num-bigint",
@@ -171,14 +171,14 @@ dependencies = [
 
 [[package]]
 name = "lungo-bir"
-version = "0.25.1243"
+version = "1.133.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "lungo-build"
-version = "0.25.1243"
+version = "1.133.0"
 dependencies = [
  "blake3",
  "dunce",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "lungo-codegen"
-version = "0.25.1243"
+version = "1.133.0"
 dependencies = [
  "lungo-bir",
  "lungo-protocol",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "lungo-protocol"
-version = "0.25.1243"
+version = "1.133.0"
 dependencies = [
  "ciborium",
  "lungo-bir",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "lungo-runtime"
-version = "0.25.1243"
+version = "1.133.0"
 dependencies = [
  "getrandom",
  "libc",

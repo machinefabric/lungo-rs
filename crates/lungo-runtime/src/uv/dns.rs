@@ -129,8 +129,9 @@ fn getnameinfo(addr: &SocketAddr) -> Result<(String, String), i32> {
 }
 
 /// Runs `lookup` on a worker thread and resolves `promise` from the event loop with the value
-/// `complete` builds from its result.
+/// `complete` builds from its result, or the error decoded as `decoding` says.
 fn run_lookup<T: Send + 'static>(
+    decoding: ErrorDecoding,
     promise: Obj,
     lookup: impl FnOnce() -> Result<T, i32> + Send + 'static,
     complete: unsafe fn(T) -> Obj,
@@ -145,7 +146,7 @@ fn run_lookup<T: Send + 'static>(
                 unsafe {
                     match result {
                         Ok(v) => crate::task::promise_resolve(except_ok(complete(v)), p.0),
-                        Err(code) => resolve_with_code(code, p.0),
+                        Err(code) => resolve_with_code(decoding, code, p.0),
                     }
                     lean_dec(p.0);
                 }
@@ -173,7 +174,7 @@ unsafe fn name_pair(names: (String, String)) -> Obj {
     }
 }
 
-pub(crate) unsafe fn get_info(name: Obj, service: Obj, family: u8) -> Obj {
+pub(crate) unsafe fn get_info(decoding: ErrorDecoding, name: Obj, service: Obj, family: u8) -> Obj {
     unsafe {
         let host = lean_string_bytes(name).to_vec();
         let serv = lean_string_bytes(service).to_vec();
@@ -193,18 +194,18 @@ pub(crate) unsafe fn get_info(name: Obj, service: Obj, family: u8) -> Obj {
         let promise = new_promise();
         // The lookup owns a reference until it completes.
         lean_inc(promise);
-        run_lookup(promise, move || getaddrinfo(&host, &serv, family), addresses);
+        run_lookup(decoding, promise, move || getaddrinfo(&host, &serv, family), addresses);
         lean_io_result_mk_ok(promise)
     }
 }
 
-pub(crate) unsafe fn get_name(addr: Obj) -> Obj {
+pub(crate) unsafe fn get_name(decoding: ErrorDecoding, addr: Obj) -> Obj {
     unsafe {
         let a = addr::socket_addr_of_lean(addr);
         reactor();
         let promise = new_promise();
         lean_inc(promise);
-        run_lookup(promise, move || getnameinfo(&a), name_pair);
+        run_lookup(decoding, promise, move || getnameinfo(&a), name_pair);
         lean_io_result_mk_ok(promise)
     }
 }

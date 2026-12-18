@@ -375,7 +375,7 @@ pub(crate) unsafe fn mk(signum: u32, repeating: bool) -> Obj {
     }
 }
 
-pub(crate) unsafe fn next(obj: Obj) -> Obj {
+pub(crate) unsafe fn next(decoding: ErrorDecoding, obj: Obj) -> Obj {
     unsafe {
         let signal = get(obj);
         let guard = reactor().lock();
@@ -396,7 +396,7 @@ pub(crate) unsafe fn next(obj: Obj) -> Obj {
                     lean_dec(promise); // The signal's.
                     lean_dec(promise); // The one that would have been returned.
                     lean_dec(obj);
-                    uv_io_error(code)
+                    uv_io_error(decoding, code)
                 }
             }
         };

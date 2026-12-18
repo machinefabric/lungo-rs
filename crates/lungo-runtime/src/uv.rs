@@ -32,6 +32,8 @@ mod udp;
 pub(crate) use errno::{uv_code_of_os_error, uv_strerror};
 
 #[cfg(not(target_os = "wasi"))]
+use crate::io::ErrorDecoding;
+#[cfg(not(target_os = "wasi"))]
 use crate::object::*;
 #[cfg(not(target_os = "wasi"))]
 use crate::registry::Unsupported;
@@ -102,24 +104,25 @@ fn none() -> Obj {
     lean_box(0)
 }
 
-/// `lean_decode_uv_error`: the `IO.Error` for libuv error `code`. `fname` is borrowed.
+/// `lean_decode_uv_error`: the `IO.Error` for libuv error `code`, decoded as `decoding` says.
+/// `fname` is borrowed.
 #[cfg(not(target_os = "wasi"))]
-unsafe fn uv_error(code: i32, fname: Option<Obj>) -> Obj {
-    unsafe { crate::io::decode_uv_error(code, fname) }
+unsafe fn uv_error(decoding: ErrorDecoding, code: i32, fname: Option<Obj>) -> Obj {
+    unsafe { crate::io::decode_uv_error(decoding, code, fname) }
 }
 
 /// An `IO` error result for libuv error `code`.
 #[cfg(not(target_os = "wasi"))]
-unsafe fn uv_io_error(code: i32) -> Obj {
-    unsafe { lean_io_result_mk_error(uv_error(code, None)) }
+unsafe fn uv_io_error(decoding: ErrorDecoding, code: i32) -> Obj {
+    unsafe { lean_io_result_mk_error(uv_error(decoding, code, None)) }
 }
 
 /// `lean_promise_resolve_with_code`: resolves `promise` (borrowed) with `Except.ok ()` or the
-/// decoded error.
+/// error decoded as `decoding` says.
 #[cfg(not(target_os = "wasi"))]
-unsafe fn resolve_with_code(status: i32, promise: Obj) {
+unsafe fn resolve_with_code(decoding: ErrorDecoding, status: i32, promise: Obj) {
     unsafe {
-        let v = if status == 0 { except_ok(lean_box(0)) } else { except_err(uv_error(status, None)) };
+        let v = if status == 0 { except_ok(lean_box(0)) } else { except_err(uv_error(decoding, status, None)) };
         crate::task::promise_resolve(v, promise);
     }
 }
@@ -155,54 +158,54 @@ pub mod externs {
         fn lean_uv_timer_cancel(t: b_obj) -> obj { timer::cancel(t) }
 
         fn lean_uv_signal_mk(signum: u32, repeating: u8) -> obj { signal::mk(signum, repeating != 0) }
-        fn lean_uv_signal_next(s: b_obj) -> obj { signal::next(s) }
+        fn lean_uv_signal_next(s: b_obj) -> obj  io_errors(errors) { signal::next(errors, s) }
         fn lean_uv_signal_stop(s: b_obj) -> obj { signal::stop(s) }
         fn lean_uv_signal_cancel(s: b_obj) -> obj { signal::cancel(s) }
 
         fn lean_uv_tcp_new() -> obj { tcp::new() }
-        fn lean_uv_tcp_connect(s: b_obj, addr: b_obj) -> obj { tcp::connect(s, addr) }
-        fn lean_uv_tcp_send(s: b_obj, data: obj) -> obj { tcp::send(s, data) }
-        fn lean_uv_tcp_recv(s: b_obj, size: u64) -> obj { tcp::recv(s, size) }
-        fn lean_uv_tcp_wait_readable(s: b_obj) -> obj { tcp::wait_readable(s) }
+        fn lean_uv_tcp_connect(s: b_obj, addr: b_obj) -> obj  io_errors(errors) { tcp::connect(errors, s, addr) }
+        fn lean_uv_tcp_send(s: b_obj, data: obj) -> obj  io_errors(errors) { tcp::send(errors, s, data) }
+        fn lean_uv_tcp_recv(s: b_obj, size: u64) -> obj  io_errors(errors) { tcp::recv(errors, s, size) }
+        fn lean_uv_tcp_wait_readable(s: b_obj) -> obj  io_errors(errors) { tcp::wait_readable(errors, s) }
         fn lean_uv_tcp_cancel_recv(s: b_obj) -> obj { tcp::cancel_recv(s) }
-        fn lean_uv_tcp_bind(s: b_obj, addr: b_obj) -> obj { tcp::bind(s, addr) }
-        fn lean_uv_tcp_listen(s: b_obj, backlog: u32) -> obj { tcp::listen(s, backlog) }
-        fn lean_uv_tcp_accept(s: b_obj) -> obj { tcp::accept(s) }
-        fn lean_uv_tcp_try_accept(s: b_obj) -> obj { tcp::try_accept(s) }
+        fn lean_uv_tcp_bind(s: b_obj, addr: b_obj) -> obj  io_errors(errors) { tcp::bind(errors, s, addr) }
+        fn lean_uv_tcp_listen(s: b_obj, backlog: u32) -> obj  io_errors(errors) { tcp::listen(errors, s, backlog) }
+        fn lean_uv_tcp_accept(s: b_obj) -> obj  io_errors(errors) { tcp::accept(errors, s) }
+        fn lean_uv_tcp_try_accept(s: b_obj) -> obj  io_errors(errors) { tcp::try_accept(errors, s) }
         fn lean_uv_tcp_cancel_accept(s: b_obj) -> obj { tcp::cancel_accept(s) }
         fn lean_uv_tcp_shutdown(s: b_obj) -> obj since(4, 35, 0) {
-            tcp::shutdown(s, tcp::RepeatedShutdown::RefusedOnceRequested)
+            tcp::shutdown(ErrorDecoding::Libuv, s, tcp::RepeatedShutdown::RefusedOnceRequested)
         }
-        fn lean_uv_tcp_shutdown_v4_34_1(s: b_obj) -> obj as lean_uv_tcp_shutdown until(4, 34, 1) {
-            tcp::shutdown(s, tcp::RepeatedShutdown::RefusedWhileInProgress)
+        fn lean_uv_tcp_shutdown_v4_34_1(s: b_obj) -> obj as lean_uv_tcp_shutdown until(4, 34, 1) io_errors(errors) {
+            tcp::shutdown(errors, s, tcp::RepeatedShutdown::RefusedWhileInProgress)
         }
-        fn lean_uv_tcp_getpeername(s: b_obj) -> obj { tcp::getpeername(s) }
-        fn lean_uv_tcp_getsockname(s: b_obj) -> obj { tcp::getsockname(s) }
-        fn lean_uv_tcp_nodelay(s: b_obj) -> obj { tcp::nodelay(s) }
-        fn lean_uv_tcp_keepalive(s: b_obj, enable: u8, delay: u32) -> obj { tcp::keepalive(s, enable, delay) }
+        fn lean_uv_tcp_getpeername(s: b_obj) -> obj  io_errors(errors) { tcp::getpeername(errors, s) }
+        fn lean_uv_tcp_getsockname(s: b_obj) -> obj  io_errors(errors) { tcp::getsockname(errors, s) }
+        fn lean_uv_tcp_nodelay(s: b_obj) -> obj  io_errors(errors) { tcp::nodelay(errors, s) }
+        fn lean_uv_tcp_keepalive(s: b_obj, enable: u8, delay: u32) -> obj  io_errors(errors) { tcp::keepalive(errors, s, enable, delay) }
 
         fn lean_uv_udp_new() -> obj { udp::new() }
-        fn lean_uv_udp_bind(s: b_obj, addr: b_obj) -> obj { udp::bind(s, addr) }
-        fn lean_uv_udp_connect(s: b_obj, addr: b_obj) -> obj { udp::connect(s, addr) }
-        fn lean_uv_udp_send(s: b_obj, data: obj, addr: b_obj) -> obj { udp::send(s, data, addr) }
-        fn lean_uv_udp_recv(s: b_obj, size: u64) -> obj { udp::recv(s, size) }
-        fn lean_uv_udp_wait_readable(s: b_obj) -> obj { udp::wait_readable(s) }
+        fn lean_uv_udp_bind(s: b_obj, addr: b_obj) -> obj  io_errors(errors) { udp::bind(errors, s, addr) }
+        fn lean_uv_udp_connect(s: b_obj, addr: b_obj) -> obj  io_errors(errors) { udp::connect(errors, s, addr) }
+        fn lean_uv_udp_send(s: b_obj, data: obj, addr: b_obj) -> obj  io_errors(errors) { udp::send(errors, s, data, addr) }
+        fn lean_uv_udp_recv(s: b_obj, size: u64) -> obj  io_errors(errors) { udp::recv(errors, s, size) }
+        fn lean_uv_udp_wait_readable(s: b_obj) -> obj  io_errors(errors) { udp::wait_readable(errors, s) }
         fn lean_uv_udp_cancel_recv(s: b_obj) -> obj { udp::cancel_recv(s) }
-        fn lean_uv_udp_getpeername(s: b_obj) -> obj { udp::getpeername(s) }
-        fn lean_uv_udp_getsockname(s: b_obj) -> obj { udp::getsockname(s) }
-        fn lean_uv_udp_set_broadcast(s: b_obj, on: u8) -> obj { udp::set_broadcast(s, on) }
-        fn lean_uv_udp_set_multicast_loop(s: b_obj, on: u8) -> obj { udp::set_multicast_loop(s, on) }
-        fn lean_uv_udp_set_multicast_ttl(s: b_obj, ttl: u32) -> obj { udp::set_multicast_ttl(s, ttl) }
-        fn lean_uv_udp_set_membership(s: b_obj, group: b_obj, iface: b_obj, membership: u8) -> obj {
-            udp::set_membership(s, group, iface, membership)
+        fn lean_uv_udp_getpeername(s: b_obj) -> obj  io_errors(errors) { udp::getpeername(errors, s) }
+        fn lean_uv_udp_getsockname(s: b_obj) -> obj  io_errors(errors) { udp::getsockname(errors, s) }
+        fn lean_uv_udp_set_broadcast(s: b_obj, on: u8) -> obj  io_errors(errors) { udp::set_broadcast(errors, s, on) }
+        fn lean_uv_udp_set_multicast_loop(s: b_obj, on: u8) -> obj  io_errors(errors) { udp::set_multicast_loop(errors, s, on) }
+        fn lean_uv_udp_set_multicast_ttl(s: b_obj, ttl: u32) -> obj  io_errors(errors) { udp::set_multicast_ttl(errors, s, ttl) }
+        fn lean_uv_udp_set_membership(s: b_obj, group: b_obj, iface: b_obj, membership: u8) -> obj io_errors(errors) {
+            udp::set_membership(errors, s, group, iface, membership)
         }
-        fn lean_uv_udp_set_multicast_interface(s: b_obj, iface: b_obj) -> obj {
-            udp::set_multicast_interface(s, iface)
+        fn lean_uv_udp_set_multicast_interface(s: b_obj, iface: b_obj) -> obj io_errors(errors) {
+            udp::set_multicast_interface(errors, s, iface)
         }
-        fn lean_uv_udp_set_ttl(s: b_obj, ttl: u32) -> obj { udp::set_ttl(s, ttl) }
+        fn lean_uv_udp_set_ttl(s: b_obj, ttl: u32) -> obj  io_errors(errors) { udp::set_ttl(errors, s, ttl) }
 
-        fn lean_uv_dns_get_info(name: b_obj, service: b_obj, family: u8) -> obj { dns::get_info(name, service, family) }
-        fn lean_uv_dns_get_name(addr: b_obj) -> obj { dns::get_name(addr) }
+        fn lean_uv_dns_get_info(name: b_obj, service: b_obj, family: u8) -> obj  io_errors(errors) { dns::get_info(errors, name, service, family) }
+        fn lean_uv_dns_get_name(addr: b_obj) -> obj  io_errors(errors) { dns::get_name(errors, addr) }
 
         fn lean_uv_pton_v4(s: b_obj) -> obj {
             match addr::c_str_bytes(s).and_then(addr::pton4) {
@@ -248,34 +251,36 @@ pub mod externs {
             }
         }
 
-        fn lean_uv_get_process_title() -> obj { system::get_process_title() }
-        fn lean_uv_set_process_title(t: b_obj) -> obj { system::set_process_title(t) }
-        fn lean_uv_uptime() -> obj { system::uptime_result() }
+        fn lean_uv_get_process_title() -> obj  io_errors(errors) { system::get_process_title(errors) }
+        fn lean_uv_set_process_title(t: b_obj) -> obj  io_errors(errors) { system::set_process_title(errors, t) }
+        fn lean_uv_uptime() -> obj  io_errors(errors) { system::uptime_result(errors) }
         fn lean_uv_os_getpid() -> obj { system::getpid() }
         fn lean_uv_os_getppid() -> obj { system::getppid() }
-        fn lean_uv_cpu_info() -> obj { system::cpu_info_result() }
-        fn lean_uv_cwd() -> obj { system::cwd() }
-        fn lean_uv_chdir(p: b_obj) -> obj { system::chdir(p) }
-        fn lean_uv_os_homedir() -> obj { system::os_homedir() }
-        fn lean_uv_os_tmpdir() -> obj { system::os_tmpdir() }
-        fn lean_uv_os_get_passwd() -> obj { system::os_get_passwd() }
-        fn lean_uv_os_get_group(gid: u64) -> obj since(4, 35, 0) { system::os_get_group(gid, None) }
+        fn lean_uv_cpu_info() -> obj  io_errors(errors) { system::cpu_info_result(errors) }
+        fn lean_uv_cwd() -> obj  io_errors(errors) { system::cwd(errors) }
+        fn lean_uv_chdir(p: b_obj) -> obj  io_errors(errors) { system::chdir(errors, p) }
+        fn lean_uv_os_homedir() -> obj  io_errors(errors) { system::os_homedir(errors) }
+        fn lean_uv_os_tmpdir() -> obj  io_errors(errors) { system::os_tmpdir(errors) }
+        fn lean_uv_os_get_passwd() -> obj  io_errors(errors) { system::os_get_passwd(errors) }
+        fn lean_uv_os_get_group(gid: u64) -> obj since(4, 35, 0) {
+            system::os_get_group(ErrorDecoding::Libuv, gid, None)
+        }
         /// Up to Lean 4.34.1, a failure names the file `group`.
-        fn lean_uv_os_get_group_v4_34_1(gid: u64) -> obj as lean_uv_os_get_group until(4, 34, 1) {
-            system::os_get_group(gid, Some("group"))
+        fn lean_uv_os_get_group_v4_34_1(gid: u64) -> obj as lean_uv_os_get_group until(4, 34, 1) io_errors(errors) {
+            system::os_get_group(errors, gid, Some("group"))
         }
         fn lean_uv_os_environ() -> obj { system::os_environ() }
         fn lean_uv_os_getenv(name: b_obj) -> obj { system::os_getenv(name) }
-        fn lean_uv_os_setenv(name: b_obj, value: b_obj) -> obj { system::os_setenv(name, value) }
-        fn lean_uv_os_unsetenv(name: b_obj) -> obj { system::os_unsetenv(name) }
-        fn lean_uv_os_gethostname() -> obj { system::os_gethostname() }
-        fn lean_uv_os_getpriority(pid: u64) -> obj { system::os_getpriority(pid) }
-        fn lean_uv_os_setpriority(pid: u64, priority: u64) -> obj { system::os_setpriority(pid, priority) }
-        fn lean_uv_os_uname() -> obj { system::os_uname() }
+        fn lean_uv_os_setenv(name: b_obj, value: b_obj) -> obj  io_errors(errors) { system::os_setenv(errors, name, value) }
+        fn lean_uv_os_unsetenv(name: b_obj) -> obj  io_errors(errors) { system::os_unsetenv(errors, name) }
+        fn lean_uv_os_gethostname() -> obj  io_errors(errors) { system::os_gethostname(errors) }
+        fn lean_uv_os_getpriority(pid: u64) -> obj  io_errors(errors) { system::os_getpriority(errors, pid) }
+        fn lean_uv_os_setpriority(pid: u64, priority: u64) -> obj  io_errors(errors) { system::os_setpriority(errors, pid, priority) }
+        fn lean_uv_os_uname() -> obj  io_errors(errors) { system::os_uname(errors) }
         fn lean_uv_hrtime() -> obj { system::hrtime() }
-        fn lean_uv_random(size: u64) -> obj { system::random(size) }
-        fn lean_uv_getrusage() -> obj { system::getrusage() }
-        fn lean_uv_exepath() -> obj { system::exepath() }
+        fn lean_uv_random(size: u64) -> obj  io_errors(errors) { system::random(errors, size) }
+        fn lean_uv_getrusage() -> obj  io_errors(errors) { system::getrusage(errors) }
+        fn lean_uv_exepath() -> obj  io_errors(errors) { system::exepath(errors) }
         fn lean_uv_get_free_memory() -> obj { system::get_free_memory() }
         fn lean_uv_get_total_memory() -> obj { system::get_total_memory() }
         fn lean_uv_get_constrained_memory() -> obj { system::get_constrained_memory() }

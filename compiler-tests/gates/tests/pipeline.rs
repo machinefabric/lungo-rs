@@ -162,7 +162,8 @@ fn test0031_proofs_are_checked_during_the_build() {
 fn test0032_an_unsupported_toolchain_is_refused_before_compilation() {
     let s = Scratch::new("imports", "toolchain-mismatch");
     for pin in [
-        "leanprover/lean4:v4.34.0",
+        "leanprover/lean4:v4.31.0",
+        "leanprover/lean4:v4.33.2",
         "leanprover/lean4:v4.35.0-rc1",
         "leanprover/lean4:v4.99.0",
         "leanprover/lean4:stable",

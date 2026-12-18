@@ -5,6 +5,7 @@
 //! its standard error and exits with status 255. On Windows children are created with
 //! `CreateProcess` (through the standard library) using Lean's command-line quoting.
 
+use crate::io::ErrorDecoding;
 #[cfg(unix)]
 use crate::io::decode_io_error;
 #[cfg(windows)]
@@ -162,12 +163,12 @@ mod imp {
         unsafe { libc::clearenv() };
     }
 
-    pub(super) unsafe fn spawn(a: SpawnArgs) -> Obj {
+    pub(super) unsafe fn spawn(decoding: ErrorDecoding, a: SpawnArgs) -> Obj {
         unsafe {
             let pipes = (|| -> Result<_, i32> { Ok((setup(a.stdin)?, setup(a.stdout)?, setup(a.stderr)?)) })();
             let (stdin_pipe, stdout_pipe, stderr_pipe) = match pipes {
                 Ok(p) => p,
-                Err(e) => return lean_io_result_mk_error(decode_io_error(e, None)),
+                Err(e) => return lean_io_result_mk_error(decode_io_error(decoding, e, None)),
             };
             // Everything the child needs is prepared before `fork`.
             let program = cstring(&a.cmd);
@@ -240,7 +241,7 @@ mod imp {
                     libc::close(p.0);
                     libc::close(p.1);
                 }
-                return lean_io_result_mk_error(decode_io_error(e, None));
+                return lean_io_result_mk_error(decode_io_error(decoding, e, None));
             }
 
             let mut parent_stdin = lean_box(0);
@@ -278,21 +279,21 @@ mod imp {
         if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) as u32 } else { 128 + libc::WTERMSIG(status) as u32 }
     }
 
-    pub(super) unsafe fn wait(child: Obj) -> Obj {
+    pub(super) unsafe fn wait(decoding: ErrorDecoding, child: Obj) -> Obj {
         unsafe {
             let mut status = 0;
             if libc::waitpid(pid_of(child), &mut status, 0) == -1 {
-                return lean_io_result_mk_error(decode_io_error(last_errno(), None));
+                return lean_io_result_mk_error(decode_io_error(decoding, last_errno(), None));
             }
             lean_io_result_mk_ok(lean_box_uint32(exit_code(status)))
         }
     }
 
-    pub(super) unsafe fn try_wait(child: Obj) -> Obj {
+    pub(super) unsafe fn try_wait(decoding: ErrorDecoding, child: Obj) -> Obj {
         unsafe {
             let mut status = 0;
             match libc::waitpid(pid_of(child), &mut status, libc::WNOHANG) {
-                -1 => lean_io_result_mk_error(decode_io_error(last_errno(), None)),
+                -1 => lean_io_result_mk_error(decode_io_error(decoding, last_errno(), None)),
                 0 => lean_io_result_mk_ok(lean_box(0)),
                 _ => {
                     let some = lean_alloc_ctor(1, 1, 0);
@@ -303,13 +304,13 @@ mod imp {
         }
     }
 
-    pub(super) unsafe fn kill(child: Obj) -> Obj {
+    pub(super) unsafe fn kill(decoding: ErrorDecoding, child: Obj) -> Obj {
         unsafe {
             let pid = pid_of(child);
             let setsid = lean_ctor_get_uint8(child, 3 * size_of::<Obj>() + 4) != 0;
             let r = if setsid { libc::killpg(pid, libc::SIGKILL) } else { libc::kill(pid, libc::SIGKILL) };
             if r == -1 {
-                return lean_io_result_mk_error(decode_io_error(last_errno(), None));
+                return lean_io_result_mk_error(decode_io_error(decoding, last_errno(), None));
             }
             lean_io_result_mk_ok(lean_box(0))
         }
@@ -337,25 +338,25 @@ mod imp {
         }
     }
 
-    pub(super) unsafe fn get_current_dir() -> Obj {
+    pub(super) unsafe fn get_current_dir(decoding: ErrorDecoding) -> Obj {
         unsafe {
             match std::env::current_dir() {
                 Ok(p) => {
                     use std::os::unix::ffi::OsStrExt;
                     lean_io_result_mk_ok(lean_mk_string_from_bytes(p.as_os_str().as_bytes()))
                 }
-                Err(e) => lean_io_result_mk_error(crate::io::io_error_from_std(&e, None)),
+                Err(e) => lean_io_result_mk_error(crate::io::io_error_from_std(decoding, &e, None)),
             }
         }
     }
 
-    pub(super) unsafe fn set_current_dir(path: Obj) -> Obj {
+    pub(super) unsafe fn set_current_dir(decoding: ErrorDecoding, path: Obj) -> Obj {
         unsafe {
             let c = cstring(lean_string_bytes(path));
             if libc::chdir(c.as_ptr()) == 0 {
                 lean_io_result_mk_ok(lean_box(0))
             } else {
-                lean_io_result_mk_error(decode_io_error(last_errno(), Some(path)))
+                lean_io_result_mk_error(decode_io_error(decoding, last_errno(), Some(path)))
             }
         }
     }
@@ -450,7 +451,7 @@ mod imp {
         }
     }
 
-    pub(super) unsafe fn spawn(a: SpawnArgs) -> Obj {
+    pub(super) unsafe fn spawn(_decoding: ErrorDecoding, a: SpawnArgs) -> Obj {
         unsafe {
             let mut cmd = Command::new(os(&a.cmd));
             for arg in &a.args {
@@ -515,7 +516,7 @@ mod imp {
         }
     }
 
-    pub(super) unsafe fn wait(child: Obj) -> Obj {
+    pub(super) unsafe fn wait(_decoding: ErrorDecoding, child: Obj) -> Obj {
         unsafe {
             match lock(child_of(child)).wait() {
                 Ok(status) => lean_io_result_mk_ok(lean_box_uint32(status.code().unwrap_or(0) as u32)),
@@ -524,7 +525,7 @@ mod imp {
         }
     }
 
-    pub(super) unsafe fn try_wait(child: Obj) -> Obj {
+    pub(super) unsafe fn try_wait(_decoding: ErrorDecoding, child: Obj) -> Obj {
         unsafe {
             match lock(child_of(child)).try_wait() {
                 Ok(None) => lean_io_result_mk_ok(lean_box(0)),
@@ -538,7 +539,7 @@ mod imp {
         }
     }
 
-    pub(super) unsafe fn kill(child: Obj) -> Obj {
+    pub(super) unsafe fn kill(_decoding: ErrorDecoding, child: Obj) -> Obj {
         unsafe {
             match lock(child_of(child)).kill() {
                 Ok(()) => lean_io_result_mk_ok(lean_box(0)),
@@ -570,7 +571,7 @@ mod imp {
         }
     }
 
-    pub(super) unsafe fn get_current_dir() -> Obj {
+    pub(super) unsafe fn get_current_dir(_decoding: ErrorDecoding) -> Obj {
         unsafe {
             match std::env::current_dir() {
                 Ok(p) => lean_io_result_mk_ok(lean_mk_string(&p.to_string_lossy())),
@@ -579,7 +580,7 @@ mod imp {
         }
     }
 
-    pub(super) unsafe fn set_current_dir(path: Obj) -> Obj {
+    pub(super) unsafe fn set_current_dir(_decoding: ErrorDecoding, path: Obj) -> Obj {
         unsafe {
             let bytes = lean_string_bytes(path);
             let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
@@ -596,25 +597,25 @@ pub mod externs {
 
     crate::lean_externs! {
         /* IO.Process.spawn (args : SpawnArgs) : IO (Child args.toStdioConfig) */
-        fn lean_io_process_spawn(args: obj) -> obj {
+        fn lean_io_process_spawn(args: obj) -> obj io_errors(errors) {
             let parsed = parse_spawn_args(args);
             lean_dec(args);
-            imp::spawn(parsed)
+            imp::spawn(errors, parsed)
         }
 
         /* Child.wait {cfg : @& StdioConfig} : @& Child cfg → IO UInt32 */
-        fn lean_io_process_child_wait(_cfg: b_obj, child: b_obj) -> obj {
-            imp::wait(child)
+        fn lean_io_process_child_wait(_cfg: b_obj, child: b_obj) -> obj io_errors(errors) {
+            imp::wait(errors, child)
         }
 
         /* Child.tryWait {cfg : @& StdioConfig} : @& Child cfg → IO (Option UInt32) */
-        fn lean_io_process_child_try_wait(_cfg: b_obj, child: b_obj) -> obj {
-            imp::try_wait(child)
+        fn lean_io_process_child_try_wait(_cfg: b_obj, child: b_obj) -> obj io_errors(errors) {
+            imp::try_wait(errors, child)
         }
 
         /* Child.kill {cfg : @& StdioConfig} : @& Child cfg → IO Unit */
-        fn lean_io_process_child_kill(_cfg: b_obj, child: b_obj) -> obj {
-            imp::kill(child)
+        fn lean_io_process_child_kill(_cfg: b_obj, child: b_obj) -> obj io_errors(errors) {
+            imp::kill(errors, child)
         }
 
         /* Child.pid {cfg : @& StdioConfig} : Child cfg → UInt32 */
@@ -638,13 +639,13 @@ pub mod externs {
         }
 
         /* getCurrentDir : IO FilePath */
-        fn lean_io_process_get_current_dir() -> obj {
-            imp::get_current_dir()
+        fn lean_io_process_get_current_dir() -> obj io_errors(errors) {
+            imp::get_current_dir(errors)
         }
 
         /* setCurrentDir (path : @& FilePath) : IO Unit */
-        fn lean_io_process_set_current_dir(path: b_obj) -> obj {
-            imp::set_current_dir(path)
+        fn lean_io_process_set_current_dir(path: b_obj) -> obj io_errors(errors) {
+            imp::set_current_dir(errors, path)
         }
     }
 }

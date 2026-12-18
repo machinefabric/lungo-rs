@@ -38,6 +38,15 @@ impl LeanVersion {
     }
 }
 
+impl LeanVersion {
+    /// `self < other`, in constant evaluation.
+    const fn const_lt(self, other: LeanVersion) -> bool {
+        self.major < other.major
+            || (self.major == other.major
+                && (self.minor < other.minor || (self.minor == other.minor && self.patch < other.patch)))
+    }
+}
+
 impl fmt::Display for LeanVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
@@ -58,9 +67,15 @@ impl LeanRelease {
     }
 }
 
-/// Every supported Lean release, oldest first. 4.34.1 is the first; every stable release after it
+/// Every supported Lean release, oldest first. 4.32.0 is the first; every stable release after it
 /// is supported, and none is dropped.
 pub const LEAN_RELEASES: &[LeanRelease] = &[
+    LeanRelease { version: LeanVersion::new(4, 32, 0), githash: "8c9756b28d64dab099da31a4c09229a9e6a2ef35" },
+    LeanRelease { version: LeanVersion::new(4, 32, 1), githash: "f054605aea4b840552cca2e725580bffd1e1b704" },
+    LeanRelease { version: LeanVersion::new(4, 32, 2), githash: "f3b06c705e6c85f5314019d5d3baab0fec5b580c" },
+    LeanRelease { version: LeanVersion::new(4, 33, 0), githash: "d8b18978322de05a8f3dba51ef03cf5461676c17" },
+    LeanRelease { version: LeanVersion::new(4, 33, 1), githash: "819816b2e0a3bf405af45ae5c7af2491d8f5bee6" },
+    LeanRelease { version: LeanVersion::new(4, 34, 0), githash: "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b" },
     LeanRelease { version: LeanVersion::new(4, 34, 1), githash: "5045d0056413266e57c625dcd7c365b10e377c52" },
     LeanRelease { version: LeanVersion::new(4, 35, 0), githash: "eb6cafb7290e8bd5f2937522d8d804f58f02bafc" },
 ];
@@ -88,6 +103,50 @@ impl Releases {
 
     pub fn contains(&self, version: LeanVersion) -> bool {
         self.since.is_none_or(|s| s <= version) && self.until.is_none_or(|u| version <= u)
+    }
+
+    /// These releases from `version` on.
+    pub const fn from(self, version: LeanVersion) -> Releases {
+        let since = match self.since {
+            Some(s) if !version.const_lt(s) => version,
+            Some(s) => s,
+            None => version,
+        };
+        Releases { since: Some(since), until: self.until }
+    }
+
+    /// These releases up to `version`.
+    pub const fn through(self, version: LeanVersion) -> Releases {
+        let until = match self.until {
+            Some(u) if version.const_lt(u) => version,
+            Some(u) => u,
+            None => version,
+        };
+        Releases { since: self.since, until: Some(until) }
+    }
+}
+
+/// How Lean's runtime turns an operating-system error into an `IO.Error` (`lean_decode_io_error`,
+/// `lean_decode_uv_error`), which Lean 4.34.0 changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorDecoding {
+    /// Up to 4.33.1: a C-runtime `errno` is classified by its value and described by the C
+    /// library's `strerror`; a libuv error keeps its (negative) libuv code.
+    Errno,
+    /// From 4.34.0: a C-runtime `errno` is classified and described as the libuv error it maps
+    /// to; a libuv error keeps the `errno` it stands for (the code negated).
+    Libuv,
+}
+
+impl ErrorDecoding {
+    /// The last release decoding errors as [`ErrorDecoding::Errno`].
+    pub const ERRNO_UNTIL: LeanVersion = LeanVersion::new(4, 33, 1);
+    /// The first release decoding errors as [`ErrorDecoding::Libuv`].
+    pub const LIBUV_SINCE: LeanVersion = LeanVersion::new(4, 34, 0);
+
+    /// The decoding of programs compiled from the release `version`.
+    pub fn of(version: LeanVersion) -> ErrorDecoding {
+        if version <= ErrorDecoding::ERRNO_UNTIL { ErrorDecoding::Errno } else { ErrorDecoding::Libuv }
     }
 }
 
@@ -151,10 +210,10 @@ mod tests {
         assert_eq!(LeanVersion::new(4, 35, 0).to_string(), "4.35.0");
     }
 
-    /// TEST0378: the supported releases are listed oldest first, once each, from 4.34.1
+    /// TEST0378: the supported releases are listed oldest first, once each, from 4.32.0
     #[test]
-    fn test0378_the_supported_releases_are_listed_oldest_first_once_each_from_4_34_1() {
-        assert_eq!(LEAN_RELEASES[0].version, LeanVersion::new(4, 34, 1));
+    fn test0378_the_supported_releases_are_listed_oldest_first_once_each_from_4_32_0() {
+        assert_eq!(LEAN_RELEASES[0].version, LeanVersion::new(4, 32, 0));
         for pair in LEAN_RELEASES.windows(2) {
             assert!(pair[0].version < pair[1].version, "{} is listed before {}", pair[0].version, pair[1].version);
         }
@@ -163,7 +222,8 @@ mod tests {
             assert!(r.githash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{}", r.version);
             assert_eq!(release(r.version), Some(r));
         }
-        assert_eq!(release(LeanVersion::new(4, 34, 0)), None);
+        assert_eq!(release(LeanVersion::new(4, 31, 0)), None);
+        assert_eq!(release(LeanVersion::new(4, 33, 2)), None);
     }
 
     /// TEST0379: a bounded implementation serves exactly the releases within its bounds

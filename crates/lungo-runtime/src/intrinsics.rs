@@ -24,7 +24,17 @@ pub use crate::uint::externs::*;
 #[cfg(not(target_os = "wasi"))]
 pub use crate::uv::externs::*;
 
-pub(crate) static TABLES: &[&[Intrinsic]] = &[
+/// The implementations, for the releases up to 4.33.1, of the primitives whose `IO.Error`
+/// decoding differs there (`lean_externs!`'s `io_errors`).
+pub mod until_4_33_1 {
+    pub use crate::io::externs::until_4_33_1::*;
+    #[cfg(not(target_os = "wasi"))]
+    pub use crate::process::externs::until_4_33_1::*;
+    #[cfg(not(target_os = "wasi"))]
+    pub use crate::uv::externs::until_4_33_1::*;
+}
+
+pub(crate) static TABLES: &[&[&[Intrinsic]]] = &[
     crate::array::externs::INTRINSICS,
     crate::float::externs::INTRINSICS,
     crate::int::externs::INTRINSICS,
@@ -57,7 +67,7 @@ pub(crate) static UNSUPPORTED_TABLES: &[&[Unsupported]] = &[
 /// implements every other primitive.
 #[cfg(not(target_os = "wasi"))]
 pub(crate) fn wasi_unavailable(symbol: &str) -> Option<&'static str> {
-    let in_table = |t: &[Intrinsic]| t.iter().any(|i| i.symbol == symbol);
+    let in_table = |t: &[&[Intrinsic]]| t.iter().flat_map(|p| p.iter()).any(|i| i.symbol == symbol);
     if in_table(crate::process::externs::INTRINSICS) {
         return Some("WebAssembly has no child processes");
     }

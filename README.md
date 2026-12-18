@@ -135,6 +135,16 @@ The examples and fixtures pin the newest supported Lean release. The tests hold 
 supported release: to run them with another, install it and name it in every `lean-toolchain`
 of a copy of this repository.
 
+The differential conformance tests (`compiler-tests/runner`) compare the conformance programs,
+compiled by lungo's Rust and C backends, with Lean's own build of them, by default from the
+release `compiler-tests/conformance` pins. `LUNGO_CONFORMANCE_RELEASE` names another supported
+release, installed with elan; the runner then builds a copy of the project pinned to it, and
+the native build uses that release's Lake:
+
+```sh
+LUNGO_CONFORMANCE_RELEASE=4.33.1 cargo test -p conformance-runner --test differential
+```
+
 ## Supporting a Lean release
 
 lungo supports the Lean releases listed in `crates/lungo-runtime/src/releases.rs`, and nothing
@@ -144,10 +154,14 @@ else. Supporting a new one takes:
   `runtime-tests/ExternInventory.lean`), and a runtime primitive for each extern that is new in
   it;
 - where it changed what a primitive does, the new behaviour as a primitive of its own, bounded
-  with `since(…)`, and the previous one bounded with `until(…)`;
+  with `since(…)`, and the previous one bounded with `until(…)`; what changed is read from the
+  difference of Lean's `src/runtime` and `src/include/lean/lean.h` between the releases. A
+  change to how operating-system errors become `IO.Error`s reaches every primitive marked
+  `io_errors`, which `lean_externs!` implements once per decoding (`ErrorDecoding`);
 - the worker's `crates/lungo-driver/worker/compat/<version>/LungoWorker/Compat.lean`, holding
   what differs in its compiler's and Lake's interface;
-- its entry in `LEAN_RELEASES`, and the tests run with it.
+- its entry in `LEAN_RELEASES`, a case in `compiler-tests/conformance/Conformance/Releases.lean`
+  for each behaviour it changed, and the differential conformance run with it.
 
 ## Contributing
 

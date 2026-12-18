@@ -1,15 +1,36 @@
 //! Generates every executable of the conformance Lake project through lungo's Rust backend and
 //! through its C backend, whose C is compiled and linked against the runtime's C library.
+//!
+//! The project is compiled from the Lean release `LUNGO_CONFORMANCE_RELEASE` names (`4.33.1`),
+//! one lungo supports, or else from the release the project pins: a copy of it pinned to that
+//! release is made in `OUT_DIR`, and the tests build the same copy with that release's own Lake
+//! (`LUNGO_CONFORMANCE_PROJECT`, `LUNGO_CONFORMANCE_PIN`).
 
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
+/// The environment variable naming the Lean release to compile the project from.
+const RELEASE_VAR: &str = "LUNGO_CONFORMANCE_RELEASE";
+
 fn main() -> lungo_build::Result<()> {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set by Cargo"));
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("set by Cargo"));
-    let project = Path::new("../conformance");
-    let lakefile = manifest.join(project).join("lakefile.toml");
-    println!("cargo::rerun-if-changed={}", lakefile.display());
+    let source = manifest.join("../conformance");
+    println!("cargo::rerun-if-changed={}", source.display());
+    println!("cargo::rerun-if-env-changed={RELEASE_VAR}");
+    let pin = match std::env::var(RELEASE_VAR) {
+        Ok(version) => format!("leanprover/lean4:v{version}"),
+        Err(std::env::VarError::NotPresent) => lungo_build::read_pin(&source)?,
+        Err(e) => panic!("{RELEASE_VAR} is not a release number: {e}"),
+    };
+    let release = lungo_build::supported_release(&pin)?;
+    let copy = out.join("conformance");
+    mirror(&source, &copy);
+    write_if_changed(&copy.join("lean-toolchain"), format!("{}\n", release.pin()).as_bytes());
+    println!("cargo::rustc-env=LUNGO_CONFORMANCE_PROJECT={}", copy.display());
+    println!("cargo::rustc-env=LUNGO_CONFORMANCE_PIN={}", release.pin());
+    let project = copy.as_path();
+    let lakefile = project.join("lakefile.toml");
     let text = std::fs::read_to_string(&lakefile).expect("the conformance lakefile exists");
     let config: toml::Table = toml::from_str(&text).expect("the conformance lakefile is valid TOML");
     let exes = config["lean_exe"].as_array().expect("the conformance project declares executables");
@@ -30,7 +51,7 @@ fn main() -> lungo_build::Result<()> {
             success: &analysis.success,
             toolchain: &analysis.toolchain,
             name,
-            local_prefix: "../conformance",
+            local_prefix: "conformance",
             target: &std::env::var("TARGET").expect("Cargo sets TARGET"),
         })
         .unwrap_or_else(|errors| {
@@ -72,4 +93,54 @@ fn main() -> lungo_build::Result<()> {
     .unwrap();
     std::fs::write(out.join("programs.rs"), dispatch).expect("writable OUT_DIR");
     Ok(())
+}
+
+/// Makes `copy` hold the files of the Lake project `source` (its build directory and pin left
+/// out) with their modification times, writing only what differs, so that Cargo sees the copy
+/// change only when the project does; what the project no longer has is removed.
+fn mirror(source: &Path, copy: &Path) {
+    std::fs::create_dir_all(copy).expect("writable OUT_DIR");
+    for entry in std::fs::read_dir(copy).expect("writable OUT_DIR") {
+        let entry = entry.expect("writable OUT_DIR");
+        let name = entry.file_name();
+        if name == ".lake" || name == "lean-toolchain" || source.join(&name).exists() {
+            continue;
+        }
+        if entry.file_type().expect("writable OUT_DIR").is_dir() {
+            lungo_driver::remove_tree(&entry.path()).expect("writable OUT_DIR");
+        } else {
+            std::fs::remove_file(entry.path()).expect("writable OUT_DIR");
+        }
+    }
+    for entry in std::fs::read_dir(source).expect("the conformance project exists") {
+        let entry = entry.expect("a readable conformance project");
+        let name = entry.file_name();
+        if name == ".lake" || name == "lean-toolchain" {
+            continue;
+        }
+        let from = entry.path();
+        let to = copy.join(&name);
+        if entry.file_type().expect("a readable conformance project").is_dir() {
+            mirror(&from, &to);
+        } else {
+            let bytes = std::fs::read(&from).expect("a readable conformance project");
+            if write_if_changed(&to, &bytes) {
+                let modified = std::fs::metadata(&from).and_then(|m| m.modified()).expect("a modification time");
+                std::fs::File::options()
+                    .write(true)
+                    .open(&to)
+                    .and_then(|f| f.set_modified(modified))
+                    .expect("writable OUT_DIR");
+            }
+        }
+    }
+}
+
+/// Writes `bytes` to `path` unless it holds them already; whether it wrote them.
+fn write_if_changed(path: &Path, bytes: &[u8]) -> bool {
+    if std::fs::read(path).is_ok_and(|current| current == bytes) {
+        return false;
+    }
+    std::fs::write(path, bytes).expect("writable OUT_DIR");
+    true
 }

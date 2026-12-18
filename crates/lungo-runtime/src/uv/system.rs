@@ -20,11 +20,11 @@ unsafe fn ok_u64(v: u64) -> Obj {
     unsafe { lean_io_result_mk_ok(lean_box_uint64(v)) }
 }
 
-unsafe fn result<T>(r: Res<T>, f: impl FnOnce(T) -> Obj) -> Obj {
+unsafe fn result<T>(decoding: ErrorDecoding, r: Res<T>, f: impl FnOnce(T) -> Obj) -> Obj {
     unsafe {
         match r {
             Ok(v) => f(v),
-            Err(code) => uv_io_error(code),
+            Err(code) => uv_io_error(decoding, code),
         }
     }
 }
@@ -84,14 +84,14 @@ fn initial_title() -> Res<Title> {
     Ok(Title { title: String::from_utf16_lossy(&buf[..n as usize]), cap: usize::MAX })
 }
 
-pub(crate) unsafe fn get_process_title() -> Obj {
+pub(crate) unsafe fn get_process_title(decoding: ErrorDecoding) -> Obj {
     unsafe {
         let r = with_title(|t| t.title.clone()).and_then(|t| if t.len() >= 512 { Err(UV_ENOBUFS) } else { Ok(t) });
-        result(r, |t| ok_str(&t))
+        result(decoding, r, |t| ok_str(&t))
     }
 }
 
-pub(crate) unsafe fn set_process_title(title: Obj) -> Obj {
+pub(crate) unsafe fn set_process_title(decoding: ErrorDecoding, title: Obj) -> Obj {
     unsafe {
         let Some(bytes) = addr::c_str_bytes(title) else { return embedded_nul_error(title) };
         let bytes = bytes.to_vec();
@@ -103,7 +103,7 @@ pub(crate) unsafe fn set_process_title(title: Obj) -> Obj {
             t.title = String::from_utf8_lossy(&bytes[..len]).into_owned();
             platform_set_title(&t.title);
         });
-        result(r, |_| lean_io_result_mk_ok(lean_box(0)))
+        result(decoding, r, |_| lean_io_result_mk_ok(lean_box(0)))
     }
 }
 
@@ -156,8 +156,8 @@ fn uptime() -> Res<u64> {
     Ok(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 1000)
 }
 
-pub(crate) unsafe fn uptime_result() -> Obj {
-    unsafe { result(uptime(), |v| ok_u64(v)) }
+pub(crate) unsafe fn uptime_result(decoding: ErrorDecoding) -> Obj {
+    unsafe { result(decoding, uptime(), |v| ok_u64(v)) }
 }
 
 pub(crate) unsafe fn getpid() -> Obj {
@@ -426,9 +426,9 @@ fn cpu_info() -> Res<Vec<CpuInfo>> {
     }
 }
 
-pub(crate) unsafe fn cpu_info_result() -> Obj {
+pub(crate) unsafe fn cpu_info_result(decoding: ErrorDecoding) -> Obj {
     unsafe {
-        result(cpu_info(), |cpus| {
+        result(decoding, cpu_info(), |cpus| {
             let arr = lean_alloc_array(cpus.len(), cpus.len());
             for (i, c) in cpus.iter().enumerate() {
                 let times = lean_alloc_ctor(0, 0, 40);
@@ -459,22 +459,22 @@ fn strip_trailing_separator(mut s: String) -> String {
     s
 }
 
-pub(crate) unsafe fn cwd() -> Obj {
+pub(crate) unsafe fn cwd(decoding: ErrorDecoding) -> Obj {
     unsafe {
         let r = std::env::current_dir()
             .map_err(io_code)
             .map(|p| strip_trailing_separator(p.to_string_lossy().into_owned()));
-        result(r, |s| ok_str(&s))
+        result(decoding, r, |s| ok_str(&s))
     }
 }
 
-pub(crate) unsafe fn chdir(path: Obj) -> Obj {
+pub(crate) unsafe fn chdir(decoding: ErrorDecoding, path: Obj) -> Obj {
     unsafe {
         let Some(bytes) = addr::c_str_bytes(path) else { return embedded_nul_error(path) };
         let p = String::from_utf8_lossy(bytes).into_owned();
         match std::env::set_current_dir(&p) {
             Ok(()) => lean_io_result_mk_ok(lean_box(0)),
-            Err(e) => lean_io_result_mk_error(uv_error(io_code(e), Some(path))),
+            Err(e) => lean_io_result_mk_error(uv_error(decoding, io_code(e), Some(path))),
         }
     }
 }
@@ -559,8 +559,8 @@ fn homedir() -> Res<String> {
     }
 }
 
-pub(crate) unsafe fn os_homedir() -> Obj {
-    unsafe { result(homedir(), |s| ok_str(&s)) }
+pub(crate) unsafe fn os_homedir(decoding: ErrorDecoding) -> Obj {
+    unsafe { result(decoding, homedir(), |s| ok_str(&s)) }
 }
 
 #[cfg(unix)]
@@ -584,8 +584,8 @@ fn tmpdir() -> Res<String> {
     Ok(strip_trailing_separator(String::from_utf16_lossy(&buf[..n as usize])))
 }
 
-pub(crate) unsafe fn os_tmpdir() -> Obj {
-    unsafe { result(tmpdir(), |s| ok_str(&s)) }
+pub(crate) unsafe fn os_tmpdir(decoding: ErrorDecoding) -> Obj {
+    unsafe { result(decoding, tmpdir(), |s| ok_str(&s)) }
 }
 
 unsafe fn opt_str(s: Option<String>) -> Obj {
@@ -597,7 +597,7 @@ unsafe fn opt_str(s: Option<String>) -> Obj {
     }
 }
 
-pub(crate) unsafe fn os_get_passwd() -> Obj {
+pub(crate) unsafe fn os_get_passwd(decoding: ErrorDecoding) -> Obj {
     unsafe {
         #[cfg(unix)]
         let r = passwd_of(libc::geteuid()).map(|p| (p.username, Some(p.uid), Some(p.gid), p.shell, p.homedir));
@@ -616,7 +616,7 @@ pub(crate) unsafe fn os_get_passwd() -> Obj {
             let name = String::from_utf16_lossy(&buf[..n]);
             Ok((name, None, None, None, Some(profile_dir()?)))
         })();
-        result(r, |(username, uid, gid, shell, homedir)| {
+        result(decoding, r, |(username, uid, gid, shell, homedir)| {
             let info = lean_alloc_ctor(0, 5, 0);
             lean_ctor_set(info, 0, lean_mk_string(&username));
             lean_ctor_set(
@@ -680,7 +680,7 @@ fn group(_gid: u64) -> Res<Option<(String, u64, Vec<String>)>> {
 }
 
 /// The group `gid`; a failure's error names the file `error_file`, if given.
-pub(crate) unsafe fn os_get_group(gid: u64, error_file: Option<&str>) -> Obj {
+pub(crate) unsafe fn os_get_group(decoding: ErrorDecoding, gid: u64, error_file: Option<&str>) -> Obj {
     unsafe {
         match group(gid) {
             Ok(None) => lean_io_result_mk_ok(none()),
@@ -698,11 +698,11 @@ pub(crate) unsafe fn os_get_group(gid: u64, error_file: Option<&str>) -> Obj {
             Err(code) => match error_file {
                 Some(file) => {
                     let fname = lean_mk_string(file);
-                    let e = uv_error(code, Some(fname));
+                    let e = uv_error(decoding, code, Some(fname));
                     lean_dec(fname);
                     lean_io_result_mk_error(e)
                 }
-                None => lean_io_result_mk_error(uv_error(code, None)),
+                None => lean_io_result_mk_error(uv_error(decoding, code, None)),
             },
         }
     }
@@ -743,13 +743,13 @@ pub(crate) unsafe fn os_getenv(name: Obj) -> Obj {
     }
 }
 
-pub(crate) unsafe fn os_setenv(name: Obj, value: Obj) -> Obj {
+pub(crate) unsafe fn os_setenv(decoding: ErrorDecoding, name: Obj, value: Obj) -> Obj {
     unsafe {
         let Some(k) = addr::c_str_bytes(name) else { return embedded_nul_error(name) };
         let Some(v) = addr::c_str_bytes(value) else { return embedded_nul_error(value) };
         let (k, v) = (String::from_utf8_lossy(k).into_owned(), String::from_utf8_lossy(v).into_owned());
         if k.is_empty() || k.contains('=') {
-            return uv_io_error(UV_EINVAL);
+            return uv_io_error(decoding, UV_EINVAL);
         }
         let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         std::env::set_var(&k, &v);
@@ -757,12 +757,12 @@ pub(crate) unsafe fn os_setenv(name: Obj, value: Obj) -> Obj {
     }
 }
 
-pub(crate) unsafe fn os_unsetenv(name: Obj) -> Obj {
+pub(crate) unsafe fn os_unsetenv(decoding: ErrorDecoding, name: Obj) -> Obj {
     unsafe {
         let Some(k) = addr::c_str_bytes(name) else { return embedded_nul_error(name) };
         let k = String::from_utf8_lossy(k).into_owned();
         if k.is_empty() || k.contains('=') {
-            return uv_io_error(UV_EINVAL);
+            return uv_io_error(decoding, UV_EINVAL);
         }
         let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         std::env::remove_var(&k);
@@ -793,8 +793,8 @@ fn hostname() -> Res<String> {
     Ok(String::from_utf16_lossy(&buf[..n]))
 }
 
-pub(crate) unsafe fn os_gethostname() -> Obj {
-    unsafe { result(hostname(), |s| ok_str(&s)) }
+pub(crate) unsafe fn os_gethostname(decoding: ErrorDecoding) -> Obj {
+    unsafe { result(decoding, hostname(), |s| ok_str(&s)) }
 }
 
 const UV_PRIORITY_LOW: i64 = 19;
@@ -906,12 +906,12 @@ fn setpriority(pid: u64, priority: i64) -> Res<()> {
     })
 }
 
-pub(crate) unsafe fn os_getpriority(pid: u64) -> Obj {
-    unsafe { result(getpriority(pid), |p| ok_u64(p as u64)) }
+pub(crate) unsafe fn os_getpriority(decoding: ErrorDecoding, pid: u64) -> Obj {
+    unsafe { result(decoding, getpriority(pid), |p| ok_u64(p as u64)) }
 }
 
-pub(crate) unsafe fn os_setpriority(pid: u64, priority: u64) -> Obj {
-    unsafe { result(setpriority(pid, priority as i64), |_| lean_io_result_mk_ok(lean_box(0))) }
+pub(crate) unsafe fn os_setpriority(decoding: ErrorDecoding, pid: u64, priority: u64) -> Obj {
+    unsafe { result(decoding, setpriority(pid, priority as i64), |_| lean_io_result_mk_ok(lean_box(0))) }
 }
 
 #[cfg(unix)]
@@ -974,9 +974,9 @@ fn uname() -> Res<[String; 4]> {
     }
 }
 
-pub(crate) unsafe fn os_uname() -> Obj {
+pub(crate) unsafe fn os_uname(decoding: ErrorDecoding) -> Obj {
     unsafe {
-        result(uname(), |[sysname, release, version, machine]| {
+        result(decoding, uname(), |[sysname, release, version, machine]| {
             let u = lean_alloc_ctor(0, 4, 0);
             lean_ctor_set(u, 0, lean_mk_string(&sysname));
             lean_ctor_set(u, 1, lean_mk_string(&release));
@@ -996,10 +996,10 @@ pub(crate) unsafe fn hrtime() -> Obj {
 
 /// `uv_random`: fills a fresh byte array with cryptographically strong random bytes on a
 /// worker thread and resolves the returned promise from the event loop.
-pub(crate) unsafe fn random(size: u64) -> Obj {
+pub(crate) unsafe fn random(decoding: ErrorDecoding, size: u64) -> Obj {
     unsafe {
         if size > 0x7FFF_FFFF {
-            return uv_io_error(UV_E2BIG);
+            return uv_io_error(decoding, UV_E2BIG);
         }
         reactor();
         let promise = new_promise();
@@ -1022,7 +1022,7 @@ pub(crate) unsafe fn random(size: u64) -> Obj {
                     let (p, ba) = (p, ba);
                     if status < 0 {
                         lean_dec(ba.0);
-                        crate::task::promise_resolve(except_err(uv_error(status, None)), p.0);
+                        crate::task::promise_resolve(except_err(uv_error(decoding, status, None)), p.0);
                     } else {
                         lean_sarray_set_size(ba.0, size as usize);
                         crate::task::promise_resolve(except_ok(ba.0), p.0);
@@ -1102,9 +1102,9 @@ fn rusage() -> Res<[u64; 16]> {
     }
 }
 
-pub(crate) unsafe fn getrusage() -> Obj {
+pub(crate) unsafe fn getrusage(decoding: ErrorDecoding) -> Obj {
     unsafe {
-        result(rusage(), |v| {
+        result(decoding, rusage(), |v| {
             let r = lean_alloc_ctor(0, 0, 16 * 8);
             for (i, x) in v.iter().enumerate() {
                 lean_ctor_set_uint64(r, 8 * i, *x);
@@ -1114,10 +1114,10 @@ pub(crate) unsafe fn getrusage() -> Obj {
     }
 }
 
-pub(crate) unsafe fn exepath() -> Obj {
+pub(crate) unsafe fn exepath(decoding: ErrorDecoding) -> Obj {
     unsafe {
         let r = std::env::current_exe().map_err(io_code).map(|p| p.to_string_lossy().into_owned());
-        result(r, |s| ok_str(&s))
+        result(decoding, r, |s| ok_str(&s))
     }
 }
 

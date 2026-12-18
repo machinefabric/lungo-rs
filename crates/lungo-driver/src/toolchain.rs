@@ -280,28 +280,34 @@ mod tests {
     fn test0141_supported_releases_are_accepted_and_other_pins_rejected() {
         let dir = std::env::temp_dir().join(format!("lng-pin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for pin in ["leanprover/lean4:v4.34.1", "leanprover/lean4:v4.35.0"] {
+        let supported: Vec<String> = LEAN_RELEASES.iter().map(LeanRelease::pin).collect();
+        for pin in &supported {
             std::fs::write(dir.join("lean-toolchain"), format!("{pin}\n")).unwrap();
-            assert_eq!(read_pin(&dir).unwrap(), pin);
+            assert_eq!(&read_pin(&dir).unwrap(), pin);
         }
         let rejected = [
             ("stable", false),
             ("leanprover/lean4:stable", false),
             ("leanprover/lean4:v4.35.0-rc3", false),
             ("leanprover/lean4:nightly-2026-10-01", false),
-            ("leanprover/lean4:v4.34.0", false),
-            ("leanprover/lean4:v4.33.0", false),
+            ("leanprover/lean4:v4.31.0", false),
+            ("leanprover/lean4:v4.33.2", false),
             ("leanprover/lean4:4.35.0", false),
             ("leanprover/lean4:v4.99.0", true),
             ("leanprover/lean4:v5.0.0", true),
         ];
+        let listed = "leanprover/lean4:v4.32.0, leanprover/lean4:v4.32.1, leanprover/lean4:v4.32.2, \
+                      leanprover/lean4:v4.33.0, leanprover/lean4:v4.33.1, leanprover/lean4:v4.34.0, \
+                      leanprover/lean4:v4.34.1, leanprover/lean4:v4.35.0";
+        assert_eq!(supported.join(", "), listed);
         for (pin, newer_release) in rejected {
             std::fs::write(dir.join("lean-toolchain"), format!("{pin}\n")).unwrap();
             match read_pin(&dir) {
                 Err(e @ Error::UnsupportedToolchain { newer, .. }) => {
                     assert_eq!(newer, newer_release, "{pin}");
                     let text = e.to_string();
-                    assert!(text.contains("leanprover/lean4:v4.34.1, leanprover/lean4:v4.35.0"), "{text}");
+                    assert!(text.contains(&format!("pins toolchain {pin:?}")), "{text}");
+                    assert!(text.contains(&format!("Supported toolchains: {listed}\n")), "{text}");
                     assert_eq!(text.contains("newer lungo may support it"), newer_release, "{text}");
                 }
                 other => panic!("{pin}: {other:?}"),

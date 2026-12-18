@@ -526,13 +526,22 @@ mod tests {
     /// TEST0388: an extern binds the runtime primitive serving the program's Lean release
     #[test]
     fn test0388_an_extern_binds_the_primitive_serving_the_programs_release() {
-        let decls = [extern_decl("lean_st_ref_get", vec![param(1, true)])];
-        let function = |version: &str| match &resolve(&decls, version).unwrap().resolutions["lean_st_ref_get"] {
-            Resolution::Intrinsic(i) => i.function,
-            other => panic!("{other:?}"),
+        let function = |symbol: &str, version: &str| {
+            let decls = [extern_decl(symbol, vec![param(1, true)])];
+            match &resolve(&decls, version).unwrap().resolutions[symbol] {
+                Resolution::Intrinsic(i) => i.function,
+                other => panic!("{other:?}"),
+            }
         };
-        assert_eq!(function("4.34.1"), "lean_st_ref_get_v4_34_1");
-        assert_eq!(function("4.35.0"), "lean_st_ref_get");
+        assert_eq!(function("lean_st_ref_get", "4.32.0"), "lean_st_ref_get_v4_34_1");
+        assert_eq!(function("lean_st_ref_get", "4.34.1"), "lean_st_ref_get_v4_34_1");
+        assert_eq!(function("lean_st_ref_get", "4.35.0"), "lean_st_ref_get");
+        // A primitive returning decoded `IO.Error`s: one implementation per decoding.
+        assert_eq!(function("lean_io_remove_file", "4.33.1"), "until_4_33_1::lean_io_remove_file");
+        assert_eq!(function("lean_io_remove_file", "4.34.0"), "lean_io_remove_file");
+        assert_eq!(function("lean_uv_tcp_shutdown", "4.32.2"), "until_4_33_1::lean_uv_tcp_shutdown_v4_34_1");
+        assert_eq!(function("lean_uv_tcp_shutdown", "4.34.0"), "lean_uv_tcp_shutdown_v4_34_1");
+        assert_eq!(function("lean_uv_tcp_shutdown", "4.35.0"), "lean_uv_tcp_shutdown");
     }
 
     /// TEST0389: a symbol the runtime implements for other releases only is unresolved, and the
@@ -571,7 +580,7 @@ mod tests {
             assert_eq!(program_release(&toolchain(&r.version.to_string(), r.githash)).unwrap(), r);
         }
         let newest = releases::newest();
-        let unknown = program_release(&toolchain("4.34.0", newest.githash)).unwrap_err();
+        let unknown = program_release(&toolchain("4.31.0", newest.githash)).unwrap_err();
         assert_eq!(unknown.code(), ErrorCode::UnsupportedToolchain);
         let rebuilt = program_release(&toolchain(&newest.version.to_string(), &"0".repeat(40))).unwrap_err();
         assert_eq!(rebuilt.code(), ErrorCode::UnsupportedToolchain);

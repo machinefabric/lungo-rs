@@ -39,6 +39,12 @@ const COMPAT_MODULE: &str = "LungoWorker/Compat.lean";
 
 /// Each supported Lean release's `LungoWorker.Compat` module (`worker/compat/<version>/`).
 pub const WORKER_COMPAT: &[(&str, &str)] = &[
+    ("4.32.0", include_str!("../worker/compat/4.32.0/LungoWorker/Compat.lean")),
+    ("4.32.1", include_str!("../worker/compat/4.32.1/LungoWorker/Compat.lean")),
+    ("4.32.2", include_str!("../worker/compat/4.32.2/LungoWorker/Compat.lean")),
+    ("4.33.0", include_str!("../worker/compat/4.33.0/LungoWorker/Compat.lean")),
+    ("4.33.1", include_str!("../worker/compat/4.33.1/LungoWorker/Compat.lean")),
+    ("4.34.0", include_str!("../worker/compat/4.34.0/LungoWorker/Compat.lean")),
     ("4.34.1", include_str!("../worker/compat/4.34.1/LungoWorker/Compat.lean")),
     ("4.35.0", include_str!("../worker/compat/4.35.0/LungoWorker/Compat.lean")),
 ];

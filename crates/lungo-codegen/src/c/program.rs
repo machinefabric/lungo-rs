@@ -154,7 +154,9 @@ impl<'a> Emitter<'a> {
         let args = args.join(", ");
         let value = match &call.implementation {
             Implementation::Lean(implementation) => format!("{}({args})", self.symbol(implementation)),
-            Implementation::Intrinsic(intrinsic) => format!("lungo_{}({args})", intrinsic.function),
+            Implementation::Intrinsic(intrinsic) => {
+                format!("{}({args})", lungo_runtime::header::primitive_symbol(intrinsic.function))
+            }
             Implementation::Toolchain(constant) => match constant {
                 ToolchainConstant::Nat(n) => format!("lungo_box({n}u)"),
                 ToolchainConstant::Bool(b) => format!("{}u", u8::from(*b)),

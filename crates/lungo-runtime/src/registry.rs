@@ -18,7 +18,7 @@
 #![allow(non_camel_case_types)]
 
 use crate::object::Obj;
-pub use crate::releases::{LeanVersion, Releases};
+pub use crate::releases::{ErrorDecoding, LeanVersion, Releases};
 
 /// An owned object argument or result.
 pub type obj = Obj;
@@ -68,7 +68,9 @@ impl Ty {
 pub struct Intrinsic {
     /// The C symbol Lean's `@[extern]` attribute names.
     pub symbol: &'static str,
-    /// The function implementing it: `intrinsics::<function>` in Rust, `lungo_<function>` in C.
+    /// The function implementing it: `intrinsics::<function>` in Rust, and in C the symbol
+    /// [`crate::header::primitive_symbol`] names (`lungo_<function>`, or for `<instance>::<name>`
+    /// `lungo_<name>_<instance>`).
     pub function: &'static str,
     /// The Lean releases whose programs it serves.
     pub releases: Releases,
@@ -90,8 +92,16 @@ pub struct Unsupported {
 ///     // The behaviour of releases up to 4.34.1, for the symbol `lean_nat_pow`.
 ///     fn lean_nat_pow_v4_34_1(a: b_obj, b: b_obj) -> obj as lean_nat_pow until(4, 34, 1) { ... }
 ///     fn lean_nat_powmod(b: b_obj, e: b_obj, m: b_obj) -> obj since(4, 35, 0) { ... }
+///     // One primitive per `IO.Error` decoding (`errors` names it in the body).
+///     fn lean_io_remove_file(fname: b_obj) -> obj io_errors(errors) { ... }
 /// }
 /// ```
+///
+/// A primitive marked `io_errors(<binding>)` can fail with an `IO.Error` decoded from an
+/// operating-system error, which Lean's runtime decodes differently before and after 4.34.0
+/// ([`ErrorDecoding`]). It is defined once and implemented twice, `<binding>` being the
+/// [`ErrorDecoding`] of each implementation: `<name>` serves the releases of its bounds from
+/// 4.34.0, and `until_4_33_1::<name>` (C symbol `lungo_<name>_until_4_33_1`) those up to 4.33.1.
 macro_rules! lean_externs {
     ($(
         $(#[$meta:meta])*
@@ -99,6 +109,7 @@ macro_rules! lean_externs {
             $(as $symbol:ident)?
             $(since($sa:literal, $sb:literal, $sc:literal))?
             $(until($ua:literal, $ub:literal, $uc:literal))?
+            $(io_errors($errors:ident))?
             $body:block
     )*) => {
         $(
@@ -106,9 +117,21 @@ macro_rules! lean_externs {
             #[allow(non_snake_case, clippy::missing_safety_doc, unused_unsafe)]
             #[inline]
             pub unsafe fn $name($($arg: $crate::registry::$ty),*) -> $crate::registry::$ret {
+                $(let $errors = $crate::releases::ErrorDecoding::Libuv;)?
                 unsafe { $body }
             }
         )*
+        /// The implementations, for the releases up to 4.33.1, of the primitives whose
+        /// `IO.Error` decoding differs there.
+        #[allow(unused_imports)]
+        pub mod until_4_33_1 {
+            use super::*;
+            $(
+                $crate::registry::errno_errors_instance! {
+                    ($($errors)?) $(#[$meta])* fn $name($($arg: $ty),*) -> $ret $body
+                }
+            )*
+        }
         /// The primitives under their C symbols (`lungo_<symbol>`), for generated C programs.
         /// Exported symbols are part of the library's interface whatever the module's visibility.
         #[cfg(feature = "capi")]
@@ -120,22 +143,82 @@ macro_rules! lean_externs {
                     unsafe { super::$name($($arg),*) }
                 }
             )*
+            pub mod until_4_33_1 {
+                $(
+                    $crate::registry::errno_errors_export! {
+                        ($($errors)?) fn $name($($arg: $ty),*) -> $ret
+                    }
+                )*
+            }
         }
+        /// Each primitive's implementations, one per range of releases.
         #[allow(dead_code)]
-        pub(crate) const INTRINSICS: &[$crate::registry::Intrinsic] = &[
+        pub(crate) const INTRINSICS: &[&[$crate::registry::Intrinsic]] = &[
             $(
-                $crate::registry::Intrinsic {
-                    symbol: $crate::registry::intrinsic_symbol!($name $($symbol)?),
-                    function: stringify!($name),
-                    releases: $crate::registry::Releases {
-                        since: $crate::registry::release_bound!($($sa, $sb, $sc)?),
-                        until: $crate::registry::release_bound!($($ua, $ub, $uc)?),
-                    },
-                    params: &[$($crate::registry::Ty::$ty),*],
-                    result: $crate::registry::Ty::$ret,
-                },
-            )*
+                $crate::registry::intrinsic_entries! {
+                    ($($errors)?) $name
+                    $crate::registry::Intrinsic {
+                        symbol: $crate::registry::intrinsic_symbol!($name $($symbol)?),
+                        function: stringify!($name),
+                        releases: $crate::registry::Releases {
+                            since: $crate::registry::release_bound!($($sa, $sb, $sc)?),
+                            until: $crate::registry::release_bound!($($ua, $ub, $uc)?),
+                        },
+                        params: &[$($crate::registry::Ty::$ty),*],
+                        result: $crate::registry::Ty::$ret,
+                    }
+                }
+            ),*
         ];
+    };
+}
+
+/// The implementation of an `io_errors` primitive for the releases up to 4.33.1; nothing for any
+/// other primitive.
+macro_rules! errno_errors_instance {
+    (() $($rest:tt)*) => {};
+    (($errors:ident) $(#[$meta:meta])* fn $name:ident($($arg:ident : $ty:ident),*) -> $ret:ident $body:block) => {
+        $(#[$meta])*
+        #[allow(non_snake_case, clippy::missing_safety_doc, unused_unsafe)]
+        #[inline]
+        pub unsafe fn $name($($arg: $crate::registry::$ty),*) -> $crate::registry::$ret {
+            let $errors = $crate::releases::ErrorDecoding::Errno;
+            unsafe { $body }
+        }
+    };
+}
+
+/// The C symbol of an `io_errors` primitive's implementation for the releases up to 4.33.1.
+#[cfg(feature = "capi")]
+macro_rules! errno_errors_export {
+    (() $($rest:tt)*) => {};
+    (($errors:ident) fn $name:ident($($arg:ident : $ty:ident),*) -> $ret:ident) => {
+        #[allow(non_snake_case, clippy::missing_safety_doc, clippy::too_many_arguments)]
+        #[unsafe(export_name = concat!("lungo_", stringify!($name), "_until_4_33_1"))]
+        pub unsafe extern "C" fn $name($($arg: $crate::registry::$ty),*) -> $crate::registry::$ret {
+            unsafe { super::super::until_4_33_1::$name($($arg),*) }
+        }
+    };
+}
+
+/// A primitive's registry entries: the one declared, or for an `io_errors` primitive one per
+/// [`ErrorDecoding`], each serving the declared releases that decode errors that way.
+macro_rules! intrinsic_entries {
+    (() $name:ident $entry:expr) => {
+        &[$entry]
+    };
+    (($errors:ident) $name:ident $entry:expr) => {
+        &[
+            $crate::registry::Intrinsic {
+                releases: $entry.releases.from($crate::releases::ErrorDecoding::LIBUV_SINCE),
+                ..$entry
+            },
+            $crate::registry::Intrinsic {
+                function: concat!("until_4_33_1::", stringify!($name)),
+                releases: $entry.releases.through($crate::releases::ErrorDecoding::ERRNO_UNTIL),
+                ..$entry
+            },
+        ]
     };
 }
 
@@ -158,11 +241,13 @@ macro_rules! release_bound {
     };
 }
 
-pub(crate) use {intrinsic_symbol, lean_externs, release_bound};
+#[cfg(feature = "capi")]
+pub(crate) use errno_errors_export;
+pub(crate) use {errno_errors_instance, intrinsic_entries, intrinsic_symbol, lean_externs, release_bound};
 
 /// Every primitive the runtime implements.
 pub fn intrinsics() -> impl Iterator<Item = &'static Intrinsic> {
-    crate::intrinsics::TABLES.iter().flat_map(|t| t.iter())
+    crate::intrinsics::TABLES.iter().flat_map(|t| t.iter()).flat_map(|p| p.iter())
 }
 
 /// Looks up the primitive implementing `symbol` for programs compiled from the Lean release

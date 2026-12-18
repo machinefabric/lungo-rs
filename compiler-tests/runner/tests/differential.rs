@@ -1,23 +1,29 @@
 //! Differential conformance: every program runs through Lean's official native backend and
 //! through each of lungo's backends (Rust, and C on the runtime's C library), and each must
-//! produce the same standard output, standard error, and exit status as the native build.
+//! produce the same standard output, standard error, and exit status as the native build. Both
+//! are built from the Lean release the runner was built for (`LUNGO_CONFORMANCE_RELEASE`, else
+//! the project's pin), the native build by that release's own Lake.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
+/// The copy of the conformance project the runner's programs were compiled from, pinned to the
+/// Lean release they were compiled from (see `build.rs`).
 fn conformance_project() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../conformance")
+    PathBuf::from(env!("LUNGO_CONFORMANCE_PROJECT"))
 }
 
-/// The Lake of the Lean release the conformance project pins, as elan installs it.
+/// The Lake of that Lean release, as elan installs it.
 fn lake() -> PathBuf {
     let home = std::env::var_os("ELAN_HOME").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap()).join(".elan")
     });
-    let pin = std::fs::read_to_string(conformance_project().join("lean-toolchain")).unwrap();
-    let toolchain = pin.trim().replace('/', "--").replace(':', "---");
-    home.join("toolchains").join(toolchain).join("bin").join(format!("lake{}", std::env::consts::EXE_SUFFIX))
+    let toolchain = env!("LUNGO_CONFORMANCE_PIN").replace('/', "--").replace(':', "---");
+    let lake =
+        home.join("toolchains").join(toolchain).join("bin").join(format!("lake{}", std::env::consts::EXE_SUFFIX));
+    assert!(lake.is_file(), "{} is not installed: {} is missing", env!("LUNGO_CONFORMANCE_PIN"), lake.display());
+    lake
 }
 
 fn programs() -> Vec<String> {

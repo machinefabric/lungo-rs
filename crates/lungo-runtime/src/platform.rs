@@ -56,7 +56,7 @@ pub mod externs {
             cfg!(target_os = "macos") as u8
         }
 
-        fn lean_system_platform_linux(_unit: obj) -> u8 {
+        fn lean_system_platform_linux(_unit: obj) -> u8 since(4, 34, 0) {
             cfg!(target_os = "linux") as u8
         }
 

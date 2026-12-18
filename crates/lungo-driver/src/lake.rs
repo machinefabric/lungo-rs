@@ -32,6 +32,7 @@ pub fn snapshot(project: &Path) -> Result<Vec<(PathBuf, String)>> {
 #[derive(Deserialize)]
 struct Manifest {
     /// The root package's name.
+    #[serde(deserialize_with = "lean_name")]
     name: String,
     #[serde(rename = "packagesDir", default)]
     packages_dir: Option<String>,
@@ -41,6 +42,7 @@ struct Manifest {
 
 #[derive(Deserialize)]
 struct ManifestPackage {
+    #[serde(deserialize_with = "lean_name")]
     name: String,
     #[serde(rename = "type")]
     kind: String,
@@ -49,6 +51,35 @@ struct ManifestPackage {
     /// A path dependency Lake copies into the packages directory (`copy = true`).
     #[serde(default)]
     copy: bool,
+}
+
+/// A package name of the manifest: Lake writes a name as Lean writes every name (`toJson`),
+/// escaping a component that is not an identifier (`«wg-lifecycle»`), and names the package, and
+/// its directory under the packages directory, by the name without escapes.
+fn lean_name<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    let escaped = String::deserialize(d)?;
+    unescape_name(&escaped).map_err(serde::de::Error::custom)
+}
+
+/// The Lean name `escaped`, written as `Name.toString` writes it, without its components'
+/// escapes (`Name.toString (escape := false)`): `Lake.«my pkg»` is `Lake.my pkg`.
+fn unescape_name(escaped: &str) -> std::result::Result<String, String> {
+    let mut out = String::with_capacity(escaped.len());
+    let mut chars = escaped.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '«' => loop {
+                match chars.next() {
+                    Some('»') => break,
+                    Some(c) => out.push(c),
+                    None => return Err(format!("the name {escaped:?} opens « without closing it")),
+                }
+            },
+            '»' => return Err(format!("the name {escaped:?} closes » without opening it")),
+            c => out.push(c),
+        }
+    }
+    Ok(out)
 }
 
 /// What the build needs to know about a Lake project before Lake runs.
@@ -202,4 +233,35 @@ fn build_targets(toolchain: &Toolchain, project: &Path, modules: &[String], offl
         return Err(Error::LeanElaboration { output });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// TEST0410: a Lake manifest's package names are read as Lake writes them, escaped like any
+    /// Lean name: `«wg-lifecycle»` names the package `wg-lifecycle`, and a dependency so named
+    /// is materialized under its unescaped name
+    #[test]
+    fn test0410_escaped_package_names_are_read_as_the_names_lake_gives_them() {
+        let dir = std::env::temp_dir().join(format!("lng-escaped-names-{}", std::process::id()));
+        let _ = crate::remove_tree(&dir);
+        std::fs::create_dir_all(dir.join(".lake/packages/my-dep")).unwrap();
+        std::fs::write(dir.join("lakefile.toml"), "name = \"wg-lifecycle\"\n").unwrap();
+        std::fs::write(
+            dir.join("lake-manifest.json"),
+            r#"{"version": "1.2.0", "packagesDir": ".lake/packages", "name": "«wg-lifecycle»", "lakeDir": ".lake",
+                "packages": [{"type": "git", "name": "«my-dep»", "url": "https://example.invalid/my-dep", "rev": "0",
+                              "inherited": false, "scope": "", "manifestFile": "lake-manifest.json"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(validate_project(&dir).unwrap().name, "wg-lifecycle");
+        assert_eq!(packages(&dir).unwrap(), vec![("my-dep".to_owned(), dir.join(".lake/packages/my-dep"))]);
+        assert_eq!(unescape_name("Lake.«my pkg».sub").unwrap(), "Lake.my pkg.sub");
+        assert_eq!(unescape_name("plain").unwrap(), "plain");
+        for bad in ["«open", "closed»", "a.«b"] {
+            assert!(unescape_name(bad).is_err(), "{bad}");
+        }
+        crate::remove_tree(&dir).unwrap();
+    }
 }

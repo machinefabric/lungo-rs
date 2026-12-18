@@ -538,7 +538,8 @@ pub mod externs {
             (!i0.is_scalar() || lean_unbox(i0) >= lean_string_size(s) - 1) as u8
         }
 
-        fn lean_string_utf8_extract(s: b_obj, b0: b_obj, e0: b_obj) -> obj {
+        /// A position beyond the machine word is out of bounds, like every other.
+        fn lean_string_utf8_extract(s: b_obj, b0: b_obj, e0: b_obj) -> obj since(4, 34, 0) {
             let b = if b0.is_scalar() { lean_unbox(b0) } else { usize::MAX };
             let mut e = if e0.is_scalar() { lean_unbox(e0) } else { usize::MAX };
             let bytes = lean_string_bytes(s);
@@ -558,7 +559,18 @@ pub mod externs {
             lean_mk_string_from_bytes_unchecked(&bytes[b..e])
         }
 
-        fn lean_string_utf8_extract_fast(s: b_obj, b0: b_obj, e0: b_obj) -> obj {
+        /// Up to Lean 4.33.1, a position beyond the machine word extracts the whole string. (Lean's
+        /// runtime returns the borrowed string itself without taking a reference to it; the
+        /// reference taken here is the one the caller owns.)
+        fn lean_string_utf8_extract_v4_33_1(s: b_obj, b0: b_obj, e0: b_obj) -> obj as lean_string_utf8_extract until(4, 33, 1) {
+            if !b0.is_scalar() || !e0.is_scalar() {
+                lean_inc(s);
+                return s;
+            }
+            lean_string_utf8_extract(s, b0, e0)
+        }
+
+        fn lean_string_utf8_extract_fast(s: b_obj, b0: b_obj, e0: b_obj) -> obj since(4, 34, 0) {
             let b = lean_unbox(b0);
             let e = lean_unbox(e0);
             let bytes = lean_string_bytes(s);
@@ -631,7 +643,7 @@ pub mod externs {
             *lean_string_cstr(s).add(i)
         }
 
-        fn lean_string_uget_byte_fast(s: b_obj, i: usize) -> u8 {
+        fn lean_string_uget_byte_fast(s: b_obj, i: usize) -> u8 since(4, 33, 0) {
             if i >= lean_string_size(s) {
                 lean_internal_panic("String.ugetUTF8Byte: index out of range");
             }

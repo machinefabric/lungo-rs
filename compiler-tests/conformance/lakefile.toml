@@ -1,6 +1,6 @@
 name = "conformance"
 version = "0.1.0"
-defaultTargets = ["numbers", "strings", "data", "higher_order", "collections", "floats", "effects", "concurrency", "panics", "initialization", "syntax", "unsafe", "process", "child"]
+defaultTargets = ["numbers", "strings", "data", "higher_order", "collections", "floats", "effects", "concurrency", "panics", "initialization", "syntax", "unsafe", "process", "child", "releases"]
 
 [[lean_lib]]
 name = "Conformance"
@@ -56,6 +56,10 @@ root = "Conformance.Unsafe"
 [[lean_exe]]
 name = "process"
 root = "Conformance.Process"
+
+[[lean_exe]]
+name = "releases"
+root = "Conformance.Releases"
 
 # A helper process spawned by `process`; the same native binary serves both backends' runs.
 [[lean_exe]]
