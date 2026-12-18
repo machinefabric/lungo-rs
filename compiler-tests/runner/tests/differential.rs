@@ -1,6 +1,7 @@
-//! Differential conformance: every program runs through Lean's official native backend and
-//! through each of lungo's backends (Rust, and C on the runtime's C library), and each must
-//! produce the same standard output, standard error, and exit status as the native build.
+//! Differential conformance: every program runs through Lean's official native backend, through
+//! each of lungo's backends (Rust, and C on the runtime's C library), and through the reference
+//! interpreter of Bridge IR's semantics (`lungo-rs/semantics`), and each must produce the same
+//! standard output, standard error, and exit status as the native build.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -10,12 +11,17 @@ fn conformance_project() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../conformance")
 }
 
-/// The Lake of the Lean release the conformance project pins, as elan installs it.
-fn lake() -> PathBuf {
+/// The Lake project of Bridge IR's semantics and its reference interpreter.
+fn semantics_project() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../semantics")
+}
+
+/// The Lake of the Lean release the Lake project `project` pins, as elan installs it.
+fn lake(project: &Path) -> PathBuf {
     let home = std::env::var_os("ELAN_HOME").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap()).join(".elan")
     });
-    let pin = std::fs::read_to_string(conformance_project().join("lean-toolchain")).unwrap();
+    let pin = std::fs::read_to_string(project.join("lean-toolchain")).unwrap();
     let toolchain = pin.trim().replace('/', "--").replace(':', "---");
     home.join("toolchains").join(toolchain).join("bin").join(format!("lake{}", std::env::consts::EXE_SUFFIX))
 }
@@ -32,7 +38,13 @@ fn programs() -> Vec<String> {
 fn build_native(programs: &[String]) {
     static BUILT: OnceLock<bool> = OnceLock::new();
     let built = BUILT.get_or_init(|| {
-        Command::new(lake()).arg("build").args(programs).current_dir(conformance_project()).status().unwrap().success()
+        Command::new(lake(&conformance_project()))
+            .arg("build")
+            .args(programs)
+            .current_dir(conformance_project())
+            .status()
+            .unwrap()
+            .success()
     });
     assert!(*built, "the native conformance build failed");
 }
@@ -57,11 +69,34 @@ fn run_native(name: &str) -> Output {
     configure(&mut Command::new(&exe)).output().unwrap_or_else(|e| panic!("cannot run {}: {e}", exe.display()))
 }
 
-/// Runs the program `name` as compiled by lungo's `backend` (`rust` or `c`).
+/// Runs the program `name` as compiled by lungo's `backend` (`rust` or `c`), or, for
+/// `semantics`, its Bridge IR (as the build script wrote it) with the reference interpreter.
 fn run_lungo(backend: &str, name: &str) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_conformance"));
-    cmd.args([backend, name]);
+    let mut cmd = if backend == "semantics" {
+        let mut cmd = Command::new(interpreter());
+        cmd.arg(Path::new(env!("OUT_DIR")).join("bir").join(format!("{name}.json")));
+        cmd
+    } else {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_conformance"));
+        cmd.args([backend, name]);
+        cmd
+    };
     configure(&mut cmd).output().unwrap()
+}
+
+/// The reference interpreter `bir-run`, built once per test process with Lean's own compiler.
+fn interpreter() -> PathBuf {
+    static BUILT: OnceLock<bool> = OnceLock::new();
+    let built = BUILT.get_or_init(|| {
+        Command::new(lake(&semantics_project()))
+            .args(["build", "bir-run"])
+            .current_dir(semantics_project())
+            .status()
+            .unwrap()
+            .success()
+    });
+    assert!(*built, "the reference interpreter's build failed");
+    semantics_project().join(".lake/build/bin").join(format!("bir-run{}", std::env::consts::EXE_SUFFIX))
 }
 
 /// Every program compiled by `backend` produces exactly the standard output, standard error
@@ -100,4 +135,10 @@ fn test0063_rust_backend_matches_the_native_lean_backend() {
 #[test]
 fn test0064_c_backend_matches_the_native_lean_backend() {
     backend_matches_the_native_lean_backend("c");
+}
+
+/// TEST0410: bridge ir semantics matches the native lean backend
+#[test]
+fn test0410_bridge_ir_semantics_matches_the_native_lean_backend() {
+    backend_matches_the_native_lean_backend("semantics");
 }

@@ -26,6 +26,7 @@ fn main() -> lungo_build::Result<()> {
         writeln!(rust_arms, "        {name:?} => Some(p_{name}::__lean_main_with(args)),").unwrap();
 
         let analysis = cfg.analyze(project, &env)?;
+        write_bridge_ir(&out, name, &analysis);
         let program = lungo_build::codegen::c::generate_program(&lungo_build::codegen::c::ProgramInput {
             success: &analysis.success,
             toolchain: &analysis.toolchain,
@@ -72,4 +73,21 @@ fn main() -> lungo_build::Result<()> {
     .unwrap();
     std::fs::write(out.join("programs.rs"), dispatch).expect("writable OUT_DIR");
     Ok(())
+}
+
+/// Writes `bir/<name>.json`: the program's Bridge IR with what running it needs besides its
+/// declarations (its `main`, the Lean definitions the runtime calls, and the Lean release it was
+/// compiled by), read by the reference interpreter of Bridge IR's semantics.
+fn write_bridge_ir(out: &Path, name: &str, analysis: &lungo_driver::Analysis) {
+    let success = &analysis.success;
+    let document = serde_json::json!({
+        "lean_version": analysis.toolchain.lean_version,
+        "entry_point": success.entry_point,
+        "runtime_exports": success.runtime_exports,
+        "program": success.bir,
+    });
+    let dir = out.join("bir");
+    std::fs::create_dir_all(&dir).expect("writable OUT_DIR");
+    let text = serde_json::to_string(&document).expect("Bridge IR serializes as JSON");
+    std::fs::write(dir.join(format!("{name}.json")), text).expect("writable OUT_DIR");
 }
