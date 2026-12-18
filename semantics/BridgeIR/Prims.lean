@@ -1,4 +1,5 @@
 import BridgeIR.Step
+import Std.Time.Zoned.Database.Windows
 
 /-!
 # The runtime primitives
@@ -939,7 +940,22 @@ def ioPrims : List (String × Prim) := [
         alloc (.array (← es.mapM fun e => do mkObj 0 #[← mkStr e.root.toString, ← mkStr e.fileName]))
     | as => arity 1 as)]
 
+/-- `Std.Time.TimeZone`: its offset in seconds, name and abbreviation, then whether it is
+daylight saving time. -/
+def mkTimeZone (tz : Std.Time.TimeZone) : PrimM Val := do
+  mkObj 0 #[← mkInt tz.offset.second.val, ← mkStr tz.name, ← mkStr tz.abbreviation]
+    (ByteArray.mk #[if tz.isDST then 1 else 0])
+
 def systemPrims : List (String × Prim) := [
+  ("lean_windows_get_next_transition", fun
+    | [zone, tm, dflt] => do
+      let next := Std.Time.Database.Windows.getNextTransition (← str zone) (← i64 tm) ((← u8 dflt) != 0)
+      io next fun
+        | none => pure none'
+        | some (t, tz) => do
+          let time ← mkObj 0 #[] (← lift (writeLE (ByteArray.mk (Array.replicate 8 0)) 0 8 t.toUInt64.toNat))
+          some' (← mkObj 0 #[time, ← mkTimeZone tz])
+    | as => arity 3 as),
   ("lean_io_mono_nanos_now", fun | [] => do ret (← mkNat (← IO.monoNanosNow)) | as => arity 0 as),
   ("lean_io_get_num_heartbeats", fun | [] => do ret (← mkNat (← IO.getNumHeartbeats)) | as => arity 0 as),
   ("lean_io_get_random_bytes", fun
