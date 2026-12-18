@@ -1,3 +1,5 @@
+import Std.Time.Zoned.Database.Windows
+
 /-!
 Behaviour that differs between the Lean releases lungo supports, each run against the native
 build of the release the project is pinned to:
@@ -8,6 +10,10 @@ build of the release the project is pinned to:
   keep the `errno` (`lean_decode_io_error`, `lean_decode_uv_error`);
 - `String.Pos.Raw.extract` at a position beyond a machine word: up to 4.33.1 the whole string,
   from 4.34.0 out of bounds like any other position;
+- on Windows, the next time-zone transition: Windows gives a transition at midnight as the last
+  millisecond of the day before, which up to 4.32.2 is truncated to the second before midnight and
+  from 4.33.0 rounded up to midnight (`lean_windows_get_next_transition`); elsewhere every release
+  refuses it alike;
 - `Nat.pow` of zero to an exponent beyond a machine word: up to 4.34.1 an internal panic that
   ends the program, from 4.35.0 zero.
 
@@ -24,6 +30,19 @@ def report (what : String) (act : IO Unit) : IO Unit := do
   catch e =>
     IO.println s!"{what}: {firstLine e}"
 
+/-- Zones whose next transition after 1 January 2023 is at local midnight, and Berlin's, at 02:00. -/
+def zones : List String :=
+  ["America/Santiago", "America/Asuncion", "America/Havana", "Asia/Beirut", "Africa/Cairo",
+   "Europe/Berlin"]
+
+def nextTransition (zone : String) : IO Unit := do
+  try
+    match ← Std.Time.Database.Windows.getNextTransition zone 1672531200 false with
+    | some (time, _) => IO.println s!"next transition in {zone}: {time}"
+    | none => IO.println s!"next transition in {zone}: none"
+  catch e =>
+    IO.println s!"next transition in {zone}: {firstLine e}"
+
 def main (args : List String) : IO Unit := do
   let missing : System.FilePath := "lungo-conformance-missing"
   let existing : System.FilePath := "Conformance"
@@ -37,6 +56,8 @@ def main (args : List String) : IO Unit := do
   report "remove a missing file" (IO.FS.removeFile missing)
   report "metadata of a missing file" (discard <| missing.metadata)
   report "link a missing file" (IO.FS.hardLink missing (missing.addExtension "link"))
+  for zone in zones do
+    nextTransition zone
   -- A word is 64 bits; the exponent depends on the arguments so that nothing is folded.
   let beyond := 2 ^ (64 + args.length)
   IO.println (String.Pos.Raw.extract "hello" ⟨2⟩ ⟨beyond⟩)
