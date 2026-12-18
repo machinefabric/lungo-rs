@@ -111,6 +111,7 @@ them against the code, and the documentation site publishes them at each release
 | `tools/lungo-dist` | Builds the distribution: a local one for development, and each artifact of a release (runtime archives, the XCFramework, the command, `lungo-py`'s wheels, the Go and Swift release trees) |
 | `packaging/` | The templates of the `lungo` command's Homebrew formula, Debian and RPM packages |
 | `examples/` | Reference examples, each a crate with its Lake project and tests in the languages it is shown in: `session` (a state machine meeting its specification), `sort` (contracts), `codec` (round trips), `clock` (claims conditional on a facility), `ledger` (a reducer refining a protocol), `oracle-monitor` (an oracle and a runtime monitor), `async-store` (async programs against a model), `semantic-model` (another package's relation, composed across packages) |
+| `semantics/` | The operational semantics of Bridge IR in Lean (Lake package `bridge-ir-semantics`), the proof that its reference interpreter `bir-run` takes the semantics' steps, and `bir-run` itself, which the conformance tests compare with Lean's native build |
 | `compiler-tests/` | Differential, property, integration, corpus, wire-format and polyglot (every language) tests |
 | `runtime-tests/` | Inventories of the toolchain's native interface |
 
@@ -136,10 +137,11 @@ supported release: to run them with another, install it and name it in every `le
 of a copy of this repository.
 
 The differential conformance tests (`compiler-tests/runner`) compare the conformance programs,
-compiled by lungo's Rust and C backends, with Lean's own build of them, by default from the
-release `compiler-tests/conformance` pins. `LUNGO_CONFORMANCE_RELEASE` names another supported
-release, installed with elan; the runner then builds a copy of the project pinned to it, and
-the native build uses that release's Lake:
+compiled by lungo's Rust and C backends and run on their Bridge IR by the reference interpreter
+of `semantics/`, with Lean's own build of them, by default from the release
+`compiler-tests/conformance` pins. `LUNGO_CONFORMANCE_RELEASE` names another supported release,
+installed with elan; the runner then builds copies of the project and of `semantics/` pinned to
+it, and the native build and the interpreter's build use that release's Lake:
 
 ```sh
 LUNGO_CONFORMANCE_RELEASE=4.33.1 cargo test -p conformance-runner --test differential

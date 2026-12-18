@@ -1,10 +1,11 @@
-//! Differential conformance: every program runs through Lean's official native backend and
-//! through each of lungo's backends (Rust, and C on the runtime's C library), and each must
-//! produce the same standard output, standard error, and exit status as the native build. Both
-//! are built from the Lean release the runner was built for (`LUNGO_CONFORMANCE_RELEASE`, else
-//! the project's pin), the native build by that release's own Lake.
+//! Differential conformance: every program runs through Lean's official native backend, through
+//! each of lungo's backends (Rust, and C on the runtime's C library), and through the reference
+//! interpreter of Bridge IR's semantics (`lungo-rs/semantics`), and each must produce the same
+//! standard output, standard error, and exit status as the native build. All are built from the
+//! Lean release the runner was built for (`LUNGO_CONFORMANCE_RELEASE`, else the project's pin),
+//! the native build and the interpreter by that release's own Lake.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
@@ -33,7 +34,7 @@ fn programs() -> Vec<String> {
 }
 
 /// Builds every executable of the conformance project with Lean's native backend, once per
-/// test process: both tests need it, and two Lake builds of one project must not run at once
+/// test process: every test needs it, and two Lake builds of one project must not run at once
 /// (they write the same files).
 fn build_native(programs: &[String]) {
     static BUILT: OnceLock<bool> = OnceLock::new();
@@ -63,11 +64,32 @@ fn run_native(name: &str) -> Output {
     configure(&mut Command::new(&exe)).output().unwrap_or_else(|e| panic!("cannot run {}: {e}", exe.display()))
 }
 
-/// Runs the program `name` as compiled by lungo's `backend` (`rust` or `c`).
+/// Runs the program `name` as compiled by lungo's `backend` (`rust` or `c`), or, for
+/// `semantics`, its Bridge IR (as the build script wrote it) with the reference interpreter.
 fn run_lungo(backend: &str, name: &str) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_conformance"));
-    cmd.args([backend, name]);
+    let mut cmd = if backend == "semantics" {
+        let mut cmd = Command::new(interpreter());
+        cmd.arg(Path::new(env!("OUT_DIR")).join("bir").join(format!("{name}.json")));
+        cmd
+    } else {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_conformance"));
+        cmd.args([backend, name]);
+        cmd
+    };
     configure(&mut cmd).output().unwrap()
+}
+
+/// The reference interpreter `bir-run`, built once per test process by the Lean release the
+/// programs were compiled from, in the copy of its Lake project pinned to it (see `build.rs`):
+/// its runtime primitives are that release's own.
+fn interpreter() -> PathBuf {
+    let project = PathBuf::from(env!("LUNGO_SEMANTICS_PROJECT"));
+    static BUILT: OnceLock<bool> = OnceLock::new();
+    let built = BUILT.get_or_init(|| {
+        Command::new(lake()).args(["build", "bir-run"]).current_dir(&project).status().unwrap().success()
+    });
+    assert!(*built, "the reference interpreter's build failed");
+    project.join(".lake/build/bin").join(format!("bir-run{}", std::env::consts::EXE_SUFFIX))
 }
 
 /// Every program compiled by `backend` produces exactly the standard output, standard error
@@ -106,4 +128,10 @@ fn test0063_rust_backend_matches_the_native_lean_backend() {
 #[test]
 fn test0064_c_backend_matches_the_native_lean_backend() {
     backend_matches_the_native_lean_backend("c");
+}
+
+/// TEST0411: bridge ir semantics matches the native lean backend
+#[test]
+fn test0411_bridge_ir_semantics_matches_the_native_lean_backend() {
+    backend_matches_the_native_lean_backend("semantics");
 }

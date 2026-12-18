@@ -1,0 +1,13 @@
+# A formal semantics of Bridge IR, and the reference interpreter that executes it: the
+# conformance runner compares the interpreter's run of every conformance program with Lean's own
+# build of it, beside lungo's backends.
+name = "bridge-ir-semantics"
+version = "0.1.0"
+defaultTargets = ["BridgeIR", "bir-run"]
+
+[[lean_lib]]
+name = "BridgeIR"
+
+[[lean_exe]]
+name = "bir-run"
+root = "Main"
