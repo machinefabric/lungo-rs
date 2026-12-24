@@ -102,10 +102,13 @@ trasferimento.
 ### LNG0110
 
 **Output generato non aggiornato.** `lungo generate --verify` (o `--link`) ha trovato una
-directory di output i cui sorgenti generati sono diversi da quelli che il progetto genera ora;
-il messaggio elenca ogni file modificato, mancante o in più. Non vengono confrontati né il
-registro della build (`build-info.json`) né un prodotto di piattaforma (il `program.wasm` del
-binding TypeScript). Esegui `lungo generate` e fai il commit dei sorgenti che scrive.
+directory di output diversa da ciò che il progetto genera ora; il messaggio elenca ogni file
+modificato, mancante o in più. `--verify` indica anche un registro della build
+(`build-info.json`) di un'altra generazione, con i campi che differiscono, e un prodotto di
+piattaforma (il `program.wasm` del binding TypeScript) collegato da un altro programma;
+`--link` confronta solo i sorgenti. Esegui `lungo generate` e fai il commit dei sorgenti e del
+registro della build che scrive. Vedi
+[che cosa confronta `--verify`](https://machinefabric.com/lungo/docs/reference/lungo-cli#generate).
 
 ### LNG0111
 

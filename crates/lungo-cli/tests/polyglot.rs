@@ -230,11 +230,12 @@ fn test0115_ts_binding() {
     let package = generate("ts");
     assert!(package.join("program.wasm").is_file(), "the WebAssembly module is linked");
 
-    // `program.wasm` is a platform product: `--verify` does not compare it, and
+    // `program.wasm` is a platform product: `--verify` holds it to the program it was
+    // linked from, and takes an output without one, as a checkout is before `--link`.
     // `--link` links it again for this machine — the same bytes `generate` linked
     // here — into an output whose sources are current, and refuses one whose
     // sources are not, leaving the module as it is.
-    let lungo = |mode: &str| {
+    let lungo = |mode: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_lungo"))
             .arg("--config")
             .arg(repo().join("compiler-tests/polyglot/lungo.toml"))
@@ -242,7 +243,7 @@ fn test0115_ts_binding() {
             .arg(format!("--ts_out={}", package.display()))
             .arg("--runtime-dir")
             .arg(&dist)
-            .arg(mode)
+            .args(mode)
             .output()
             .unwrap();
         (
@@ -252,17 +253,39 @@ fn test0115_ts_binding() {
     };
     let module = package.join("program.wasm");
     let linked = std::fs::read(&module).unwrap();
+    let (ok, text) = lungo(&["--verify"]);
+    assert!(ok && text.contains("verified: ts") && !text.contains("not checked"), "{text}");
+    // A module linked from another program is stale: `--verify` names it, and `generate` does
+    // not take the output for up to date.
+    let other = root().join("ts-other-program");
+    support::generate(&repo().join("examples/session/lungo.toml"), "ts", &other, &dist);
+    let stale = std::fs::read(other.join("program.wasm")).unwrap();
+    std::fs::write(&module, &stale).unwrap();
+    let (ok, text) = lungo(&["--verify"]);
+    assert!(!ok && text.contains("LNG0110") && text.contains("changed: program.wasm"), "{text}");
+    assert!(!text.contains("build-info.json") && !text.contains("index.js"), "only the module is stale: {text}");
+    assert!(std::fs::read(&module).unwrap() == stale, "--verify writes nothing");
+    // So is one an older lungo linked, which ends without the section that names its program.
+    let section = linked.windows(13).rposition(|name| name == b"lungo.program").unwrap() - 4;
+    std::fs::write(&module, &linked[..section]).unwrap();
+    let (ok, text) = lungo(&["--verify"]);
+    assert!(!ok && text.contains("changed: program.wasm") && text.contains("`lungo generate --link`"), "{text}");
+    std::fs::write(&module, &stale).unwrap();
+    let (ok, text) = lungo(&[]);
+    assert!(ok && text.contains("generated ts"), "{text}");
+    assert!(std::fs::read(&module).unwrap() == linked, "generate left a stale module");
+    std::fs::remove_file(&module).unwrap();
+    let (ok, text) = lungo(&["--verify"]);
+    assert!(ok && text.contains("(program.wasm is not there and was not checked"), "{text}");
     std::fs::write(&module, b"linked elsewhere").unwrap();
-    let (ok, text) = lungo("--verify");
-    assert!(ok && text.contains("verified: ts"), "--verify compared the platform product:\n{text}");
-    let (ok, text) = lungo("--link");
+    let (ok, text) = lungo(&["--link"]);
     assert!(ok && text.contains("linked: ts"), "{text}");
     assert!(std::fs::read(&module).unwrap() == linked, "--link did not link the module generate linked");
     let index = package.join("index.js");
     let source = std::fs::read_to_string(&index).unwrap();
     std::fs::write(&index, format!("{source}// edited by hand\n")).unwrap();
     std::fs::write(&module, b"linked elsewhere").unwrap();
-    let (ok, text) = lungo("--link");
+    let (ok, text) = lungo(&["--link"]);
     assert!(!ok && text.contains("LNG0110") && text.contains("changed: index.js"), "{text}");
     assert_eq!(std::fs::read(&module).unwrap(), b"linked elsewhere", "--link linked over stale sources");
     std::fs::write(&index, source).unwrap();

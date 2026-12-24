@@ -48,11 +48,13 @@ pub struct Settings<'a> {
 pub enum Mode {
     /// Write the generated sources and link this machine's platform products.
     Write,
-    /// Compare the generated sources with what the project generates now, writing nothing.
-    /// Platform products are not compared: each machine links its own.
+    /// Compare every output with what the project generates now, writing nothing: its sources
+    /// byte for byte, its build record by what was generated ([`output::record_difference`]), and
+    /// a platform product by the program it was linked from, since each machine links its own.
     Verify,
     /// Check the generated sources as `Verify` does, then link this machine's platform
-    /// products into outputs whose sources are current, leaving the sources as they are.
+    /// products into outputs whose sources are current, leaving the sources and the build
+    /// record as they are.
     Link,
 }
 
@@ -129,12 +131,14 @@ fn runtime_cache(rel: &str) -> bool {
 }
 
 /// How the output directory `dir` differs from what the project generates now: the sources
-/// `expected`, besides the platform products named `products`, which are not compared.
+/// `expected`, besides the platform products named `products`, and `stale`, what was found
+/// wrong with the files that are not compared byte for byte.
 fn drift(
     dir: &Path,
     expected: &BTreeMap<String, Vec<u8>>,
     products: &[&str],
     actual: &BTreeMap<String, Vec<u8>>,
+    stale: Vec<String>,
 ) -> Option<String> {
     let mut lines = Vec::new();
     for (rel, bytes) in expected {
@@ -150,8 +154,29 @@ fn drift(
             .filter(|rel| !expected.contains_key(*rel) && !products.contains(&rel.as_str()) && !runtime_cache(rel))
             .map(|rel| format!("  extra:   {rel}")),
     );
+    lines.extend(stale);
     (!lines.is_empty())
         .then(|| format!("{} is not what the project generates now:\n{}", dir.display(), lines.join("\n")))
+}
+
+/// How the build record of the output directory `dir` differs from `expected`, as a line of
+/// [`drift`].
+fn record_drift(dir: &Path, expected: &[u8]) -> Result<Option<String>> {
+    let path = dir.join(output::BUILD_INFO);
+    if !path.exists() {
+        return Ok(Some(format!("  missing: {}", output::BUILD_INFO)));
+    }
+    let actual = std::fs::read(&path).map_err(|e| Error::io(format!("cannot read {}", path.display()), e))?;
+    Ok(output::record_difference(expected, &actual)
+        .map(|fields| format!("  changed: {} ({fields})", output::BUILD_INFO)))
+}
+
+/// Whether the WebAssembly module of the output directory `dir` was linked from the program its
+/// build record names; true of an output that links none.
+fn module_is_current(dir: &Path, previous: &output::PreviousBuild) -> bool {
+    previous.linked_program.as_ref().is_none_or(|program| {
+        std::fs::read(dir.join(WASM_MODULE)).is_ok_and(|module| crate::wasm::is_linked_from(&module, program))
+    })
 }
 
 /// Runs the generation, or with `verify` the comparison; one report line per output.
@@ -181,15 +206,20 @@ pub fn run(s: &Settings) -> Result<Vec<String>> {
             let outcome = builder.run_with(&project, &env, &|ctx| analyses.get(ctx, &env));
             let compared = outcome.and_then(|o| {
                 let expected = output::output_files(&scratch.join(&o.name))?;
-                let actual = output::output_files(&dir.join(&o.name))?;
-                Ok((dir.join(&o.name), expected, actual))
+                let at = dir.join(&o.name);
+                let actual = output::output_files(&at)?;
+                let record = scratch.join(&o.name).join(output::BUILD_INFO);
+                let record =
+                    std::fs::read(&record).map_err(|e| Error::io(format!("cannot read {}", record.display()), e))?;
+                let stale = record_drift(&at, &record)?;
+                Ok((at, expected, actual, stale))
             });
             if scratch.exists() {
                 lungo_driver::remove_tree(&scratch)
                     .map_err(|e| Error::io(format!("cannot remove {}", scratch.display()), e))?;
             }
-            let (at, expected, actual) = compared?;
-            match drift(&at, &expected, &[], &actual) {
+            let (at, expected, actual, stale) = compared?;
+            match drift(&at, &expected, &[], &actual, stale.into_iter().collect()) {
                 Some(d) => drifts.push(d),
                 None => report.push(format!("verified: rust {}", at.display())),
             }
@@ -258,6 +288,7 @@ pub fn run(s: &Settings) -> Result<Vec<String>> {
             && let Some(previous) = output::read_build_info(&o.dir, &ctx.project)
             && previous.build_key == key.value
             && output::still_current(&o.dir, &previous)
+            && module_is_current(&o.dir, &previous)
         {
             report.push(format!("up to date: {} {}", o.language, o.dir.display()));
             continue;
@@ -307,15 +338,40 @@ pub fn run(s: &Settings) -> Result<Vec<String>> {
             ".lungo-work-{}",
             dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
         ));
+        let mut info = output::BuildInfo::new(&key, &ctx, analysis, &analysis.success.input_files, &[])?;
+        if o.language == "ts" {
+            info.linked_program = Some(crate::wasm::program_digest(&program.files, &program.boundary));
+        }
         if s.mode != Mode::Write {
+            let actual = output::output_files(&dir)?;
+            // A checkout has no platform product until one is linked there: said, not refused.
+            let unlinked: Vec<&str> = products.iter().copied().filter(|rel| !actual.contains_key(*rel)).collect();
+            let mut stale = Vec::new();
+            if s.mode == Mode::Verify {
+                stale.extend(record_drift(&dir, info.record(&files, products.iter().copied()).as_bytes())?);
+                if let (Some(program), Some(module)) = (&info.linked_program, actual.get(WASM_MODULE))
+                    && !crate::wasm::is_linked_from(module, program)
+                {
+                    stale.push(format!(
+                        "  changed: {WASM_MODULE} (it does not name the program generated now as what it was linked from: `lungo generate --link` links it again)"
+                    ));
+                }
+            }
             let expected: BTreeMap<String, Vec<u8>> =
                 files.iter().map(|(k, v)| (k.clone(), v.as_bytes().to_vec())).collect();
-            if let Some(d) = drift(&o.dir, &expected, products, &output::output_files(&dir)?) {
+            if let Some(d) = drift(&o.dir, &expected, products, &actual, stale) {
                 drifts.push(d);
                 continue;
             }
             if s.mode == Mode::Verify {
-                report.push(format!("verified: {} {}", o.language, o.dir.display()));
+                let mut line = format!("verified: {} {}", o.language, o.dir.display());
+                if !unlinked.is_empty() {
+                    line.push_str(&format!(
+                        " ({} is not there and was not checked: `lungo generate --link` links it)",
+                        unlinked.join(", ")
+                    ));
+                }
+                report.push(line);
                 continue;
             }
         }
@@ -335,7 +391,6 @@ pub fn run(s: &Settings) -> Result<Vec<String>> {
             report.push(format!("linked: {} {} for this machine", o.language, o.dir.display()));
             continue;
         }
-        let info = output::BuildInfo::new(&key, &ctx, analysis, &analysis.success.input_files, &[])?;
         let written = output::publish(&dir, &files, &binary, &info)?;
         report_writes(s.report_writes.as_deref(), &written)?;
         if work.exists() {
@@ -411,27 +466,27 @@ mod drift_tests {
         let mut actual = expected.clone();
         actual.insert("__pycache__/__init__.cpython-311.pyc".into(), b"c".to_vec());
         actual.insert("sub/__pycache__/m.cpython-312.pyc".into(), b"c".to_vec());
-        assert_eq!(drift(Path::new("out"), &expected, &[], &actual), None);
+        assert_eq!(drift(Path::new("out"), &expected, &[], &actual, Vec::new()), None);
 
         actual.insert("stray.pyc".into(), b"c".to_vec());
-        let report = drift(Path::new("out"), &expected, &[], &actual).expect("a stray file is drift");
+        let report = drift(Path::new("out"), &expected, &[], &actual, Vec::new()).expect("a stray file is drift");
         assert!(report.contains("extra:   stray.pyc") && !report.contains("__pycache__"), "{report}");
     }
 
-    /// TEST0085: A platform product is neither compared nor extra: another machine linked the one in the
-    /// directory, from the same sources. A source that differs still is drift beside it.
+    /// TEST0085: A platform product's bytes are neither compared nor extra: another machine linked the
+    /// one in the directory, from the same sources. A source that differs still is drift beside it.
     #[test]
     fn test0085_a_platform_product_is_not_compared_and_a_changed_source_is() {
         let expected: BTreeMap<String, Vec<u8>> = [("index.js".to_string(), b"js".to_vec())].into();
         let mut actual = expected.clone();
         actual.insert(WASM_MODULE.into(), b"linked elsewhere".to_vec());
-        assert_eq!(drift(Path::new("out"), &expected, &[WASM_MODULE], &actual), None);
+        assert_eq!(drift(Path::new("out"), &expected, &[WASM_MODULE], &actual, Vec::new()), None);
 
-        let report = drift(Path::new("out"), &expected, &[], &actual).expect("unnamed, it is a stray file");
+        let report = drift(Path::new("out"), &expected, &[], &actual, Vec::new()).expect("unnamed, it is a stray file");
         assert!(report.contains("extra:   program.wasm"), "{report}");
 
         actual.insert("index.js".into(), b"edited".to_vec());
-        let report = drift(Path::new("out"), &expected, &[WASM_MODULE], &actual).expect("a changed source");
+        let report = drift(Path::new("out"), &expected, &[WASM_MODULE], &actual, Vec::new()).expect("a changed source");
         assert!(report.contains("changed: index.js") && !report.contains("program.wasm"), "{report}");
     }
 }

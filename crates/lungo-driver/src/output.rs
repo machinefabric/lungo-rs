@@ -36,6 +36,38 @@ pub struct BuildInfo {
     /// between machines building the same sources. Named, not digested — each machine links
     /// its own, and an output is reused while it holds them.
     pub platform_products: Vec<String>,
+    /// The digest of the program the platform products are linked from, the same on every
+    /// machine, which each product carries too: a product linked from another program is
+    /// stale. `None` when the output has no product that carries one.
+    pub linked_program: Option<String>,
+}
+
+/// The fields of the build record that say where and by which build of lungo an output was
+/// generated, not what was generated: two machines generating the same output from the same
+/// project record different values. `build_key` covers the host, the toolchain's files and the
+/// running lungo executable; `worker_identity` the worker built for the host;
+/// `link_directives` the output's and the toolchain's absolute paths.
+pub const MACHINE_FIELDS: &[&str] = &["build_key", "link_directives", "worker_identity"];
+
+/// How the build record `actual` of an output differs from `expected`, the one the project
+/// generates now: `None` when both record the same generation, else the fields that differ.
+/// The value of a field in [`MACHINE_FIELDS`] is not compared; each must be there.
+pub fn record_difference(expected: &[u8], actual: &[u8]) -> Option<String> {
+    type Record = serde_json::Map<String, serde_json::Value>;
+    let expected: Record = serde_json::from_slice(expected).expect("a build record is a JSON object");
+    let Ok(actual) = serde_json::from_slice::<Record>(actual) else {
+        return Some("not a build record".to_owned());
+    };
+    let differing: std::collections::BTreeSet<&str> = expected
+        .iter()
+        .filter(|(field, value)| match actual.get(*field) {
+            Some(found) => found != *value && !MACHINE_FIELDS.contains(&field.as_str()),
+            None => true,
+        })
+        .map(|(field, _)| field.as_str())
+        .chain(actual.keys().filter(|field| !expected.contains_key(*field)).map(String::as_str))
+        .collect();
+    (!differing.is_empty()).then(|| differing.into_iter().collect::<Vec<_>>().join(", "))
 }
 
 impl BuildInfo {
@@ -74,7 +106,21 @@ impl BuildInfo {
             link_directives: link_directives.to_vec(),
             output_digests: BTreeMap::new(),
             platform_products: Vec::new(),
+            linked_program: None,
         })
+    }
+
+    /// The text of `build-info.json` for an output of the sources `files` and the platform
+    /// products named `products`.
+    pub fn record<'a>(&self, files: &BTreeMap<String, String>, products: impl IntoIterator<Item = &'a str>) -> String {
+        let info = BuildInfo {
+            output_digests: files.iter().map(|(rel, text)| (rel.clone(), hash_bytes(text.as_bytes()))).collect(),
+            platform_products: products.into_iter().map(str::to_owned).collect(),
+            ..self.clone()
+        };
+        let mut record = serde_json::to_string_pretty(&info).expect("build info serializes");
+        record.push('\n');
+        record
     }
 }
 
@@ -86,6 +132,7 @@ pub struct PreviousBuild {
     pub link_directives: Vec<String>,
     pub output_digests: BTreeMap<String, String>,
     pub platform_products: Vec<String>,
+    pub linked_program: Option<String>,
 }
 
 /// The record of how an output directory was generated.
@@ -142,6 +189,7 @@ pub fn read_build_info(out_dir: &Path, project: &Path) -> Option<PreviousBuild> 
         link_directives: info.link_directives,
         output_digests: info.output_digests,
         platform_products: info.platform_products,
+        linked_program: info.linked_program,
     })
 }
 
@@ -163,7 +211,7 @@ pub fn still_current(out_dir: &Path, previous: &PreviousBuild) -> bool {
 }
 
 /// The files of the output directory `dir` (none if it does not exist), by `/`-separated path,
-/// without the build record: it records how the output was generated, not what was generated.
+/// without the build record, which is compared by its fields ([`record_difference`]).
 pub fn output_files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
         let entries = fs::read_dir(dir).map_err(|e| Error::io(format!("cannot read {}", dir.display()), e))?;
@@ -253,7 +301,6 @@ pub fn publish(
         crate::remove_tree(&staging).map_err(|e| Error::io(format!("cannot clear {}", staging.display()), e))?;
     }
     let entries = files.iter().map(|(k, v)| (k, v.as_bytes())).chain(products.iter().map(|(k, v)| (k, v.as_slice())));
-    let mut info = info.clone();
     let mut written = BTreeMap::new();
     for (rel, bytes) in entries {
         if rel.starts_with('/') || rel.split('/').any(|c| c == ".." || c == "." || c.is_empty()) {
@@ -269,14 +316,8 @@ pub fn publish(
             .map_err(|e| Error::io(format!("cannot create {}", staging.display()), e))?;
         fs::write(&dest, bytes).map_err(|e| Error::io(format!("cannot write {}", dest.display()), e))?;
         written.insert(rel.clone(), sha256(bytes));
-        if products.contains_key(rel) {
-            info.platform_products.push(rel.clone());
-        } else {
-            info.output_digests.insert(rel.clone(), hash_bytes(bytes));
-        }
     }
-    let mut record = serde_json::to_string_pretty(&info).expect("build info serializes");
-    record.push('\n');
+    let record = info.record(files, products.keys().map(String::as_str));
     fs::write(staging.join(BUILD_INFO), &record).map_err(|e| Error::io("cannot write build-info.json", e))?;
     written.insert(BUILD_INFO.to_owned(), sha256(record.as_bytes()));
     let previous = parent.join(format!(".{name}.lungo-previous-{}", std::process::id()));
@@ -387,7 +428,39 @@ mod platform_product_tests {
             link_directives: Vec::new(),
             output_digests: BTreeMap::new(),
             platform_products: Vec::new(),
+            linked_program: None,
         }
+    }
+
+    /// TEST0413: A build record is stale when a field of what was generated differs, is missing or
+    /// is unknown, each named; one written on another machine, whose machine fields alone differ,
+    /// is not.
+    #[test]
+    fn test0413_a_record_is_compared_by_what_was_generated() {
+        let files: BTreeMap<String, String> = [("index.js".to_string(), "js".to_string())].into();
+        let expected = record().record(&files, ["program.wasm"]);
+        let difference = |change: &dyn Fn(&mut BuildInfo)| {
+            let mut info = record();
+            change(&mut info);
+            record_difference(expected.as_bytes(), info.record(&files, ["program.wasm"]).as_bytes())
+        };
+        assert_eq!(difference(&|_| ()), None);
+        let elsewhere = difference(&|info| {
+            info.build_key = "another".into();
+            info.worker_identity = "another".into();
+            info.link_directives = vec!["cargo::rustc-link-search=native=/elsewhere".into()];
+        });
+        assert_eq!(elsewhere, None);
+        let stale = difference(&|info| {
+            info.input_digests.insert("Formal.lean".into(), "older".into());
+            info.linked_program = Some("older".into());
+        });
+        assert_eq!(stale.as_deref(), Some("input_digests, linked_program"));
+
+        let edited = expected.replace("\"build_key\"", "\"key\"");
+        assert_eq!(record_difference(expected.as_bytes(), edited.as_bytes()).as_deref(), Some("build_key, key"));
+        assert!(record_difference(expected.as_bytes(), b"{}").is_some());
+        assert_eq!(record_difference(expected.as_bytes(), b"").as_deref(), Some("not a build record"));
     }
 
     /// An empty directory of the test's own, removed when it ends.

@@ -4,6 +4,7 @@
 use crate::runtime::ensure_verified;
 use lungo_build::codegen::c::boundary::Boundary;
 use lungo_build::{Error, Result};
+use lungo_driver::fingerprint::{Hasher, hash_bytes};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,8 +65,61 @@ fn exports(boundary: &Boundary) -> Vec<String> {
     out
 }
 
+/// The name of the custom section, the module's last, that says what it was linked from.
+const PROGRAM_SECTION: &str = "lungo.program";
+
+/// The length of a digest in the section: lowercase hex.
+const DIGEST_LEN: usize = 64;
+
+/// What `lungo` decides of the module it links, as one digest, the same on every machine: the
+/// program's C, the exported symbols, and the versions of the runtime and of the wasi-sdk. The
+/// runtime's own bytes are the linking machine's and are not covered.
+pub fn program_digest(program_files: &BTreeMap<String, String>, boundary: &Boundary) -> String {
+    let mut h = Hasher::new("linked-program");
+    h.str(env!("CARGO_PKG_VERSION")).field(&lungo_build::RUNTIME_ABI_VERSION.to_le_bytes()).str(WASI_SDK_VERSION);
+    h.field(&(program_files.len() as u64).to_le_bytes());
+    for (rel, text) in program_files {
+        h.str(rel).str(text);
+    }
+    for symbol in exports(boundary) {
+        h.str(&symbol);
+    }
+    h.finish()
+}
+
+/// The section that ends a module: its size is fixed, so it is found from the module's end.
+fn program_section(program: &str, module: &str) -> Vec<u8> {
+    let size = 1 + PROGRAM_SECTION.len() + 2 * DIGEST_LEN;
+    // Both the id (0, a custom section) and the name's length are one byte; the size is a
+    // two-byte LEB128.
+    let mut section = vec![0, (size & 0x7f) as u8 | 0x80, (size >> 7) as u8, PROGRAM_SECTION.len() as u8];
+    section.extend(PROGRAM_SECTION.as_bytes());
+    section.extend(program.as_bytes());
+    section.extend(module.as_bytes());
+    section
+}
+
+/// `module` with the section that names `program`, the digest of what it was linked from, and
+/// the digest of the module itself.
+fn with_program(mut module: Vec<u8>, program: &str) -> Vec<u8> {
+    let own = hash_bytes(&module);
+    module.extend(program_section(program, &own));
+    module
+}
+
+/// Whether `module` was linked by `lungo` from the program with digest `program`, and holds what
+/// was linked then.
+pub fn is_linked_from(module: &[u8], program: &str) -> bool {
+    let section = program_section(program, &"0".repeat(DIGEST_LEN)).len();
+    module.len().checked_sub(section).is_some_and(|end| {
+        let (linked, found) = module.split_at(end);
+        found == program_section(program, &hash_bytes(linked))
+    })
+}
+
 /// Compiles the program's C (`program_files`, paths under `program/`) and links it with the
-/// `wasm32-wasip1` runtime package `runtime` into a WebAssembly reactor module.
+/// `wasm32-wasip1` runtime package `runtime` into a WebAssembly reactor module, which names the
+/// program it was linked from ([`is_linked_from`]).
 pub fn link(
     program_files: &BTreeMap<String, String>,
     boundary: &Boundary,
@@ -116,5 +170,35 @@ pub fn link(
             output: format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)),
         });
     }
-    std::fs::read(&out).map_err(|e| Error::io(format!("cannot read {}", out.display()), e))
+    let module = std::fs::read(&out).map_err(|e| Error::io(format!("cannot read {}", out.display()), e))?;
+    Ok(with_program(module, &program_digest(program_files, boundary)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// TEST0414: A module names the program it was linked from: another program's module, one
+    /// changed since it was linked, and one that names none are each told apart from it, whatever
+    /// machine linked it.
+    #[test]
+    fn test0414_a_module_names_the_program_it_was_linked_from() {
+        let (program, another) = (hash_bytes(b"program"), hash_bytes(b"another program"));
+        let bare = b"\0asm\x01\0\0\0".to_vec();
+        let module = with_program(bare.clone(), &program);
+        assert!(is_linked_from(&module, &program));
+        assert!(!is_linked_from(&module, &another));
+        assert!(!is_linked_from(&bare, &program) && !is_linked_from(b"", &program));
+        let elsewhere = with_program([bare.as_slice(), b"\0\x02\x01x"].concat(), &program);
+        assert!(elsewhere != module && is_linked_from(&elsewhere, &program));
+        for at in 0..module.len() {
+            let mut changed = module.clone();
+            changed[at] ^= 1;
+            assert!(!is_linked_from(&changed, &program), "byte {at} changed unnoticed");
+        }
+        // The section is one WebAssembly reads: id, LEB128 size, then exactly that many bytes.
+        let section = &module[bare.len()..];
+        let size = usize::from(section[1] & 0x7f) | usize::from(section[2]) << 7;
+        assert_eq!((section[0], section[2] & 0x80, size), (0, 0, section.len() - 3));
+    }
 }

@@ -122,10 +122,11 @@ struct GenerateArgs {
     /// else the pinned release, downloaded and verified).
     #[arg(long)]
     wasi_sdk: Option<PathBuf>,
-    /// Write nothing: check that every output directory holds exactly the sources the project
-    /// generates now, and fail with LNG0110 naming each file that differs, is missing or is extra.
-    /// Platform products (the TypeScript binding's `program.wasm`) are not compared: each machine
-    /// links its own.
+    /// Write nothing: check that every output directory holds what the project generates now, and
+    /// fail with LNG0110 naming each file that differs, is missing or is extra. The build record
+    /// (`build-info.json`) is compared without the fields that differ between machines, and a
+    /// platform product (the TypeScript binding's `program.wasm`), which each machine links for
+    /// itself, by the program it was linked from.
     #[arg(long, conflicts_with = "link")]
     verify: bool,
     /// Link this machine's platform products (the TypeScript binding's `program.wasm`) into the

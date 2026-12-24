@@ -410,8 +410,40 @@ fn test0104_verify_names_every_file_that_is_not_what_the_project_generates() {
         format!("{original}// edited by hand\n"),
         "--verify changes nothing"
     );
-    // build-info.json records how the output was generated: it is not compared.
+}
+
+/// TEST0415: verify refuses a build record that records another generation, naming it, and takes one another machine wrote
+#[test]
+fn test0415_verify_refuses_a_stale_build_record_by_name() {
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("verify-record-out");
+    if out.exists() {
+        lungo_driver::remove_tree(&out).unwrap();
+    }
+    let flag = format!("--rust_out={}", out.display());
     ok(&["generate", &flag]);
-    std::fs::write(module.join("build-info.json"), "{}\n").unwrap();
-    assert!(verify("build info").0, "the build record is not part of what is generated");
+    let path = out.join("formal/build-info.json");
+    let fresh: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let verify = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut record = fresh.clone();
+        change(&mut record);
+        std::fs::write(&path, record.to_string()).unwrap();
+        let (success, stdout, stderr) = cli(&["generate", "--verify", &flag]);
+        (success, format!("{stdout}{stderr}"))
+    };
+    let (success, text) = verify(&|_| ());
+    assert!(success, "{text}");
+    let (success, text) = verify(&|record| {
+        record["build_key"] = "another machine's".into();
+        record["worker_identity"] = "another machine's".into();
+    });
+    assert!(success, "a record written on another machine is refused: {text}");
+    let (success, text) = verify(&|record| {
+        let inputs = record["input_digests"].as_object_mut().unwrap();
+        *inputs.values_mut().next().unwrap() = "older".into();
+    });
+    assert!(!success && text.contains("LNG0110"), "{text}");
+    assert!(text.contains("changed: build-info.json (input_digests)"), "{text}");
+    std::fs::remove_file(&path).unwrap();
+    let (success, _, stderr) = cli(&["generate", "--verify", &flag]);
+    assert!(!success && stderr.contains("missing: build-info.json"), "{stderr}");
 }

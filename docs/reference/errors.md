@@ -99,10 +99,12 @@ download was tampered with or corrupted in transit.
 ### LNG0110
 
 **Generated output is out of date.** `lungo generate --verify` (or `--link`) found an output
-directory whose generated sources are not what the project generates now; the message names
-every file that changed, is missing, or is extra. Neither the build record (`build-info.json`)
-nor a platform product (the TypeScript binding's `program.wasm`) is compared. Run
-`lungo generate` and commit the sources it writes.
+directory that is not what the project generates now; the message names every file that
+changed, is missing, or is extra. `--verify` also names a build record (`build-info.json`) of
+another generation, with the fields that differ, and a platform product (the TypeScript
+binding's `program.wasm`) linked from another program; `--link` compares only the sources. Run
+`lungo generate` and commit the sources and the build record it writes. See
+[what `--verify` compares](https://machinefabric.com/lungo/docs/reference/lungo-cli#generate).
 
 ### LNG0111
 
