@@ -1,0 +1,41 @@
+# The size each program is measured at: a second or more on its fastest side.
+# `allocator = true`: also measured with the two allocators exchanged.
+[empty]
+size = 5
+[binarytrees]
+size = 20
+allocator = true
+[rbmap]
+size = 1200000
+allocator = true
+[rbmap_shared]
+size = 500000
+allocator = true
+[deriv]
+size = 10
+allocator = true
+[const_fold]
+size = 22
+allocator = true
+[qsort]
+size = 6000000
+[array_shared]
+size = 2000000
+[nat_small]
+size = 3000000
+[nat_big]
+size = 8000
+[uint64_loop]
+size = 600000000
+[nbody]
+size = 3000000
+[strings]
+size = 3500000
+[bytearray]
+size = 200000000
+[closures]
+size = 1200000
+allocator = true
+[json]
+size = 320000
+allocator = true

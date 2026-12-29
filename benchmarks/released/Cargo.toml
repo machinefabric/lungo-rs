@@ -1,0 +1,31 @@
+# The same programs on the last lungo a reader can install, from crates.io. A workspace of its
+# own, since one build cannot hold two versions of the runtime's C symbols.
+[workspace]
+
+[package]
+name = "bench-programs-released"
+version = "0.0.0"
+edition = "2024"
+publish = false
+build = "../programs/build.rs"
+description = "The Lean benchmark programs, compiled by the released lungo"
+
+[[bin]]
+name = "bench-programs-released"
+path = "../programs/src/main.rs"
+
+[features]
+mimalloc = ["dep:mimalloc"]
+
+[dependencies]
+lungo = "=1.132.0"
+lungo-runtime = { version = "=1.132.0", features = ["capi"] }
+mimalloc = { version = "0.1", default-features = false, optional = true }
+
+[build-dependencies]
+cc = "1.2"
+lungo-build = "=1.132.0"
+toml = "0.8"
+
+[profile.release]
+opt-level = 3

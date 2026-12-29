@@ -1,0 +1,43 @@
+# Runtime benchmarks
+
+How fast programs compiled by lungo run beside the same programs compiled by Lean itself. One
+Lake project (`lean/`) is built by Lake with Lean's C backend and runtime, and by lungo's Rust
+and C backends; `boundary/` measures a call from Rust into Lean and from Lean into Rust.
+
+## Run them
+
+You need Linux, the Lean release `lean/lean-toolchain` pins (installed with elan), clang and
+Rust. In this folder:
+
+```sh
+cargo run --release -p bench-harness -- all --cpu 2 --out results
+```
+
+It builds every side, checks that every side prints what native Lean prints, and measures.
+`build`, `check` and `measure` do one step; `--only rbmap,json` takes some programs,
+`--rounds N` sets the repetitions (11), and `--extra-rounds N` those of the released lungo and of
+the exchanged allocators (5).
+
+For numbers worth quoting, let nothing else run on the machine, keep it on mains power, and give
+`--cpu` a core whose sibling thread is idle too.
+
+## Read the results
+
+| File | What it holds |
+|---|---|
+| `tables.md` | the tables: median, least and most seconds, times native, peak memory |
+| `runs.jsonl` | every run: time, processor time, peak memory, clock, temperature, load, output |
+| `boundary.jsonl` | every measurement of a call, in nanoseconds |
+| `environment.json` | the machine, the versions and the build settings |
+
+Times are of the whole process, so `empty` shows what starting costs. Peak memory is the
+operating system's figure for the process. The sides take turns within every round, and each
+round starts with another one.
+
+## Change them
+
+A program is a module in `lean/Bench`, a `lean_exe` in `lean/lakefile.toml`, and a size in
+`programs.toml` at which its fastest side takes a second or more. It takes its size from the
+command line and prints a checksum of everything it computed. `allocator = true` also measures it
+with the allocators exchanged: lungo on mimalloc, and Lean's runtime on the system's allocator
+(`native/system-allocator.c`).

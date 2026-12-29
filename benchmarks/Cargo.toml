@@ -1,0 +1,9 @@
+# A workspace of its own: the benchmarks are built at release settings when they are asked for,
+# and never by a build or a test of lungo's own workspace.
+[workspace]
+members = ["programs", "harness", "boundary"]
+resolver = "3"
+
+# Cargo's own release profile, which is what a user of lungo gets without asking.
+[profile.release]
+opt-level = 3
