@@ -20,7 +20,7 @@ mimalloc = ["dep:mimalloc"]
 [dependencies]
 lungo = "=1.132.0"
 lungo-runtime = { version = "=1.132.0", features = ["capi"] }
-mimalloc = { version = "0.1", default-features = false, optional = true }
+mimalloc = { version = "=0.1.52", default-features = false, optional = true }
 
 [build-dependencies]
 cc = "1.2"

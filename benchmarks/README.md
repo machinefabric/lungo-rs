@@ -29,6 +29,7 @@ For numbers worth quoting, let nothing else run on the machine, keep it on mains
 | `runs.jsonl` | every run: time, processor time, peak memory, clock, temperature, load, output |
 | `boundary.jsonl` | every measurement of a call, in nanoseconds |
 | `environment.json` | the machine, the versions and the build settings |
+| `Cargo.lock` | the version of every crate built |
 
 Times are of the whole process, so `empty` shows what starting costs. Peak memory is the
 operating system's figure for the process. The sides take turns within every round, and each

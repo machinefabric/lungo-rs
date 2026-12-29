@@ -372,6 +372,8 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
         std::fs::write(options.out.join(name), text).unwrap_or_else(|e| fail(&format!("cannot write {name}: {e}")))
     };
     write("environment.json", &serde_json::to_string_pretty(&environment(options)).expect("JSON"));
+    // The lock is not committed, since it names the version of the lungo beside it.
+    write("Cargo.lock", &read(&root().join("Cargo.lock")));
     let mut raw = std::fs::File::create(options.out.join("runs.jsonl")).expect("a writable results directory");
     let mut results: BTreeMap<(String, &str), Vec<(f64, i64)>> = BTreeMap::new();
     let mut expected: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
