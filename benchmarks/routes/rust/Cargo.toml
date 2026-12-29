@@ -1,0 +1,10 @@
+[package]
+name = "bench-rust"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The benchmark programs in Rust: as Aeneas can translate it, and as one writes it otherwise"
+
+[dependencies]
+num-bigint = "0.4"
+serde_json = { version = "1.0", features = ["preserve_order"] }

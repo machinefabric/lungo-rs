@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-const USAGE: &str = "usage: bench-harness all|build|check|measure [--out DIR] [--rounds N] [--extra-rounds N] [--cpu N] [--minutes N] [--core-percent N] [--only PROGRAM,...]";
+const USAGE: &str = "usage: bench-harness all|build|check|measure [--out DIR] [--rounds N] [--extra-rounds N] [--cpu N] [--set runtime|routes] [--minutes N] [--core-percent N] [--only PROGRAM,...]";
 
 struct Options {
     out: PathBuf,
@@ -21,6 +21,8 @@ struct Options {
     /// How long the measuring may take: a round that would not fit is not begun.
     minutes: f64,
     core_percent: f64,
+    /// Whether the set is `routes`, and not `runtime`.
+    routes: bool,
     only: Option<Vec<String>>,
 }
 
@@ -41,48 +43,91 @@ struct Side {
 }
 
 const SIDES: &[Side] = &[
-    Side { name: "native", command: |b, p| vec![b.lake.join(p)], main: true, allocator: false },
+    Side { name: "native", command: |b, p| vec![b.get("lake").join(p)], main: true, allocator: false },
     Side {
         name: "lungo-rust",
-        command: |b, p| vec![b.tree.clone(), "rust".into(), p.into()],
+        command: |b, p| vec![b.get("tree"), "rust".into(), p.into()],
         main: true,
         allocator: false,
     },
-    Side { name: "lungo-c", command: |b, p| vec![b.tree.clone(), "c".into(), p.into()], main: true, allocator: false },
+    Side { name: "lungo-c", command: |b, p| vec![b.get("tree"), "c".into(), p.into()], main: true, allocator: false },
     Side {
         name: "released-rust",
-        command: |b, p| vec![b.released.clone(), "rust".into(), p.into()],
+        command: |b, p| vec![b.get("released"), "rust".into(), p.into()],
         main: false,
         allocator: false,
     },
     Side {
         name: "released-c",
-        command: |b, p| vec![b.released.clone(), "c".into(), p.into()],
+        command: |b, p| vec![b.get("released"), "c".into(), p.into()],
         main: false,
         allocator: false,
     },
-    Side { name: "native-malloc", command: |b, p| vec![b.native_malloc.join(p)], main: false, allocator: true },
+    Side { name: "native-malloc", command: |b, p| vec![b.get("native-malloc").join(p)], main: false, allocator: true },
     Side {
         name: "lungo-rust-mimalloc",
-        command: |b, p| vec![b.mimalloc.clone(), "rust".into(), p.into()],
+        command: |b, p| vec![b.get("mimalloc"), "rust".into(), p.into()],
         main: false,
         allocator: true,
     },
     Side {
         name: "lungo-c-mimalloc",
-        command: |b, p| vec![b.mimalloc.clone(), "c".into(), p.into()],
+        command: |b, p| vec![b.get("mimalloc"), "c".into(), p.into()],
         main: false,
         allocator: true,
     },
 ];
 
-struct Built {
-    lake: PathBuf,
-    native_malloc: PathBuf,
-    tree: PathBuf,
-    released: PathBuf,
-    mimalloc: PathBuf,
-    boundary: PathBuf,
+/// The sides of `--set routes`: lungo beside other ways to a program one can prove things of, and
+/// beside Rust as one writes it otherwise.
+const ROUTES: &[Side] = &[
+    Side { name: "native", command: |b, p| vec![b.get("lake").join(p)], main: true, allocator: false },
+    Side {
+        name: "lungo-rust",
+        command: |b, p| vec![b.get("tree"), "rust".into(), p.into()],
+        main: true,
+        allocator: false,
+    },
+    Side {
+        name: "rust-aeneas",
+        command: |b, p| vec![b.get("rust"), "aeneas".into(), p.into()],
+        main: true,
+        allocator: false,
+    },
+    Side {
+        name: "rust-idiomatic",
+        command: |b, p| vec![b.get("rust"), "idiomatic".into(), p.into()],
+        main: true,
+        allocator: false,
+    },
+    Side { name: "ocaml", command: |b, p| vec![b.get("ocaml"), p.into()], main: true, allocator: false },
+    Side {
+        name: "dafny",
+        command: |b, p| vec!["dotnet".into(), b.get("dafny"), p.into()],
+        main: true,
+        allocator: false,
+    },
+];
+
+/// Whether a side has a program: `routes/README.md` says why one does not.
+fn has(side: &str, program: &str) -> bool {
+    match side {
+        "rust-aeneas" => program != "nat_big",
+        "rust-idiomatic" => {
+            ["rbmap", "qsort", "array_shared", "nat_big", "strings", "bytearray", "json"].contains(&program)
+        }
+        "dafny" => program != "nbody",
+        _ => true,
+    }
+}
+
+/// What was built, by name.
+struct Built(BTreeMap<&'static str, PathBuf>);
+
+impl Built {
+    fn get(&self, name: &str) -> PathBuf {
+        self.0.get(name).unwrap_or_else(|| panic!("{name} is not built for this set")).clone()
+    }
 }
 
 fn root() -> PathBuf {
@@ -99,6 +144,7 @@ fn main() {
         cpu: 2,
         minutes: f64::INFINITY,
         core_percent: CORE_PERCENT,
+        routes: false,
         only: None,
     };
     while let Some(flag) = args.next() {
@@ -109,6 +155,13 @@ fn main() {
             "--rounds" => options.rounds = number(),
             "--extra-rounds" => options.extra_rounds = number(),
             "--cpu" => options.cpu = number(),
+            "--set" => {
+                options.routes = match value.as_str() {
+                    "runtime" => false,
+                    "routes" => true,
+                    _ => fail(&format!("--set is runtime or routes, and not {value:?}")),
+                }
+            }
             "--minutes" => {
                 options.minutes =
                     value.parse().unwrap_or_else(|_| fail(&format!("--minutes: {value:?} is not a number")))
@@ -122,7 +175,7 @@ fn main() {
         }
     }
     let programs = programs(&options);
-    let built = build(&programs);
+    let built = build(&programs, options.routes);
     match command.as_str() {
         "build" => {}
         "check" => check(&built, &programs, &options),
@@ -147,7 +200,8 @@ fn programs(options: &Options) -> Vec<Program> {
     for exe in lakefile["lean_exe"].as_array().expect("the lakefile declares executables") {
         let name = exe["name"].as_str().expect("an executable has a name").to_owned();
         let entry = table.get(&name).unwrap_or_else(|| fail(&format!("programs.toml gives no size for {name}")));
-        let size = entry["size"].as_integer().expect("`size` is a number") as u64;
+        let size = if options.routes { entry.get("routes").unwrap_or(&entry["size"]) } else { &entry["size"] };
+        let size = size.as_integer().expect("`size` and `routes` are numbers") as u64;
         let allocator = entry.get("allocator").is_some_and(|a| a.as_bool().expect("`allocator` is a boolean"));
         programs.push(Program { name, size, allocator });
     }
@@ -180,10 +234,38 @@ fn lean_bin() -> PathBuf {
     bin
 }
 
-fn build(programs: &[Program]) -> Built {
+fn build(programs: &[Program], routes: bool) -> Built {
     let root = root();
     let bin = lean_bin();
     must(Command::new(bin.join("lake")).arg("build").current_dir(root.join("lean")));
+    let mut built = BTreeMap::from([
+        ("lake", root.join("lean/.lake/build/bin")),
+        ("tree", cargo_build(&root.join("Cargo.toml"), "bench-programs", &[])),
+    ]);
+    if routes {
+        built.insert("rust", cargo_build(&root.join("Cargo.toml"), "bench-rust", &[]));
+        let out = root.join("target/routes");
+        std::fs::create_dir_all(&out).expect("a writable build directory");
+        // The compiler writes beside its source.
+        let source = out.join("bench.ml");
+        std::fs::copy(root.join("routes/ocaml/bench.ml"), &source).expect("a writable build directory");
+        let ocaml = out.join("bench-ocaml");
+        must(Command::new("ocamlopt").args(["-I", "+zarith", "zarith.cmxa"]).arg(&source).arg("-o").arg(&ocaml));
+        built.insert("ocaml", ocaml);
+        let dafny = out.join("bench-dafny");
+        must(
+            Command::new("dafny")
+                // Without a compiler server, which would outlive the build and keep what it inherits.
+                .env("UseSharedCompilation", "false")
+                .env("MSBUILDDISABLENODEREUSE", "1")
+                .env("DOTNET_CLI_USE_MSBUILD_SERVER", "0")
+                .args(["build", "--target", "cs", "--output"])
+                .arg(&dafny)
+                .arg(root.join("routes/dafny/Bench.dfy")),
+        );
+        built.insert("dafny", dafny.with_extension("dll"));
+        return Built(built);
+    }
     let native_malloc = root.join("lean/.lake/build/system-allocator");
     std::fs::create_dir_all(&native_malloc).expect("a writable build directory");
     let ir = root.join("lean/.lake/build/ir/Bench");
@@ -202,21 +284,20 @@ fn build(programs: &[Program]) -> Built {
                 .arg(root.join("native/system-allocator.c")),
         );
     }
-    Built {
-        lake: root.join("lean/.lake/build/bin"),
-        native_malloc,
-        tree: cargo_build(&root.join("Cargo.toml"), "bench-programs", &[]),
-        released: cargo_build(&root.join("released/Cargo.toml"), "bench-programs-released", &[]),
-        mimalloc: cargo_build(&root.join("Cargo.toml"), "bench-programs", &["--features", "mimalloc"]),
-        boundary: cargo_build(&root.join("Cargo.toml"), "bench-boundary", &[]),
-    }
+    built.insert("native-malloc", native_malloc);
+    built.insert("released", cargo_build(&root.join("released/Cargo.toml"), "bench-programs-released", &[]));
+    built.insert("mimalloc", cargo_build(&root.join("Cargo.toml"), "bench-programs", &["--features", "mimalloc"]));
+    built.insert("boundary", cargo_build(&root.join("Cargo.toml"), "bench-boundary", &[]));
+    Built(built)
 }
 
+/// Runs a build step, and shows all it said where it fails: some tools write errors to one stream,
+/// some to the other.
 fn must(command: &mut Command) {
-    let status =
-        command.stdout(Stdio::null()).status().unwrap_or_else(|e| fail(&format!("cannot run {command:?}: {e}")));
-    if !status.success() {
-        fail(&format!("{command:?} failed: {status}"));
+    let output = command.output().unwrap_or_else(|e| fail(&format!("cannot run {command:?}: {e}")));
+    if !output.status.success() {
+        let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        fail(&format!("{out}{err}{command:?} failed: {}", output.status));
     }
 }
 
@@ -245,6 +326,9 @@ fn cargo_build(manifest: &Path, package: &str, features: &[&str]) -> PathBuf {
     copy
 }
 
+/// The stack every measured process may use, in bytes.
+const STACK: libc::rlim_t = 4 << 30;
+
 struct Run {
     seconds: f64,
     cpu_seconds: f64,
@@ -265,6 +349,16 @@ fn run(command: &[PathBuf], size: u64, cpu: usize) -> Run {
             let mut set: libc::cpu_set_t = std::mem::zeroed();
             libc::CPU_SET(cpu, &mut set);
             if libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Programs that build long lists by recursion need more than the usual 8 MiB in some
+            // languages; every side gets the same, as far as the machine allows.
+            let mut stack: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_STACK, &mut stack) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            stack.rlim_cur = stack.rlim_max.min(STACK);
+            if libc::setrlimit(libc::RLIMIT_STACK, &stack) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -480,9 +574,13 @@ fn others_since(before: &Usage) -> Vec<(String, u32, f64)> {
     others
 }
 
-/// The sides a program is run on: all of them, or in the main rounds only the main table's.
-fn sides(program: &Program, extra: bool) -> impl Iterator<Item = &'static Side> + '_ {
-    SIDES.iter().filter(move |s| s.main || (extra && (!s.allocator || program.allocator)))
+/// The sides a program is run on: of the set `runtime` all of them, or in the main rounds only the
+/// main table's.
+fn sides(program: &Program, routes: bool, extra: bool) -> impl Iterator<Item = &'static Side> + '_ {
+    let set = if routes { ROUTES } else { SIDES };
+    set.iter()
+        .filter(move |s| s.main || (extra && (!s.allocator || program.allocator)))
+        .filter(move |s| !routes || has(s.name, &program.name))
 }
 
 /// Every side of every program prints what Lean's own build prints.
@@ -490,7 +588,7 @@ fn check(built: &Built, programs: &[Program], options: &Options) {
     let mut differing = 0;
     for program in programs {
         let expected = run(&(SIDES[0].command)(built, &program.name), program.size, options.cpu).output;
-        for side in sides(program, true).skip(1) {
+        for side in sides(program, options.routes, true).skip(1) {
             let output = run(&(side.command)(built, &program.name), program.size, options.cpu).output;
             if output != expected {
                 differing += 1;
@@ -506,9 +604,9 @@ fn check(built: &Built, programs: &[Program], options: &Options) {
         }
         println!("{} {}: {}", program.name, program.size, String::from_utf8_lossy(&expected).trim_end());
     }
-    if options.only.is_none() {
+    if options.only.is_none() && !options.routes {
         // It fails by itself where the two runtimes answer differently.
-        run(&[built.boundary.clone()], 1, options.cpu);
+        run(&[built.get("boundary")], 1, options.cpu);
         println!("boundary: both runtimes answered alike");
     }
     if differing > 0 {
@@ -562,7 +660,7 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
         let (mut lines, mut kept_runs, mut kept_calls) = (Vec::new(), Vec::new(), String::new());
         for program in programs {
             // Each round starts with another side, so that none always follows the same one.
-            let mut order: Vec<&Side> = sides(program, round < options.extra_rounds).collect();
+            let mut order: Vec<&Side> = sides(program, options.routes, round < options.extra_rounds).collect();
             let first = round % order.len();
             order.rotate_left(first);
             for side in order {
@@ -615,8 +713,8 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
                 }
             }
         }
-        if options.only.is_none() {
-            let run = run(&[built.boundary.clone()], 1, options.cpu);
+        if options.only.is_none() && !options.routes {
+            let run = run(&[built.get("boundary")], 1, options.cpu);
             own_seconds[0] += run.user_seconds;
             own_seconds[1] += run.cpu_seconds - run.user_seconds;
             kept_calls = String::from_utf8(run.output).expect("JSON is UTF-8");
@@ -651,7 +749,7 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
         for (key, run) in kept_runs {
             results.entry(key).or_default().push(run);
         }
-        if options.only.is_none() {
+        if options.only.is_none() && !options.routes {
             calls.write_all(kept_calls.as_bytes()).expect("a writable results file");
             for (i, line) in kept_calls.lines().enumerate() {
                 let line: Value = serde_json::from_str(line).expect("the boundary program prints JSON");
@@ -698,8 +796,9 @@ fn median(values: &mut [f64]) -> f64 {
 
 fn tables(programs: &[Program], results: &BTreeMap<(String, &str), Vec<(f64, i64)>>) -> String {
     let mut text = String::new();
-    let groups: [(&str, &[&str]); 3] = [
+    let groups: [(&str, &[&str]); 4] = [
         ("Native Lean and lungo", &["native", "lungo-rust", "lungo-c"]),
+        ("lungo and other routes", &["native", "lungo-rust", "rust-aeneas", "rust-idiomatic", "ocaml", "dafny"]),
         ("The released lungo", &["native", "released-rust", "released-c"]),
         (
             "The allocators exchanged",
@@ -707,20 +806,28 @@ fn tables(programs: &[Program], results: &BTreeMap<(String, &str), Vec<(f64, i64
         ),
     ];
     for (title, sides) in groups {
-        let last = sides[sides.len() - 1];
-        if !programs.iter().any(|p| results.contains_key(&(p.name.clone(), last))) {
+        // Every side of a group is measured, or none, but for the programs a route does not have.
+        let measured = |p: &Program| {
+            let mut had = sides.iter().filter(|s| has(s, &p.name));
+            had.all(|s| results.contains_key(&(p.name.clone(), *s)))
+        };
+        if !programs.iter().any(measured) {
             continue;
         }
         writeln!(text, "## {title}\n\nSeconds: median (least to most) of the runs that count; times native; peak memory in MiB; how many runs count.\n").unwrap();
         writeln!(text, "| Program | {} |\n|---|{}", sides.join(" | "), "---|".repeat(sides.len())).unwrap();
         for program in programs {
-            if !results.contains_key(&(program.name.clone(), last)) {
+            if !measured(program) {
                 continue;
             }
             let mut base = f64::NAN;
             write!(text, "| {} |", program.name).unwrap();
             for side in sides {
-                let runs = &results[&(program.name.clone(), *side)];
+                let Some(runs) = results.get(&(program.name.clone(), *side)) else {
+                    let why = if *side == "rust-idiomatic" { "as rust-aeneas" } else { "none" };
+                    write!(text, " {why} |").unwrap();
+                    continue;
+                };
                 if runs.is_empty() {
                     write!(text, " no run counts |").unwrap();
                     continue;
@@ -807,9 +914,17 @@ fn environment(options: &Options) -> Value {
             "lungo-rust": "cargo build --release, opt-level 3, Cargo's other defaults (16 codegen units, thin-local LTO), the system's allocator",
             "lungo-c": "the generated C with clang -O3 -DNDEBUG, linked with the runtime built as lungo-rust's",
             "released-rust, released-c": "the same with lungo =1.132.0 from crates.io",
+            "rust-aeneas, rust-idiomatic": "cargo build --release, as lungo-rust",
+            "ocaml": "ocamlopt without flambda, its defaults",
+            "dafny": "dafny build --target cs, run by dotnet with its defaults: starting and compiling at run time are in the times",
             "native-malloc": "the C of native with leanc -O3 -DNDEBUG, linked with native/system-allocator.c in place of mimalloc",
             "lungo-rust-mimalloc, lungo-c-mimalloc": "as lungo-rust and lungo-c with the mimalloc crate as the global allocator",
         },
+        "set": if options.routes { "routes" } else { "runtime" },
+        "stack_bytes": STACK,
+        "ocamlopt": options.routes.then(|| tool(Path::new("ocamlopt"), &["-config"])),
+        "dafny": options.routes.then(|| tool(Path::new("dafny"), &["--version"])),
+        "dotnet": options.routes.then(|| tool(Path::new("dotnet"), &["--info"])),
         "rounds": options.rounds,
         "extra_rounds": options.extra_rounds,
     })

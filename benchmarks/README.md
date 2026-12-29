@@ -14,7 +14,8 @@ cargo run --release -p bench-harness -- all --cpu 2 --out results
 ```
 
 It builds every side, checks that every side prints what native Lean prints, and measures.
-`build`, `check` and `measure` do one step; `--only rbmap,json` takes some programs,
+`--set routes` compares lungo with other ways to a program one can prove things of instead
+([routes](routes/README.md)). `build`, `check` and `measure` do one step; `--only rbmap,json` takes some programs,
 `--rounds N` sets the repetitions (11), and `--extra-rounds N` those of the released lungo and of
 the exchanged allocators (5).
 

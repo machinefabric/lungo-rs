@@ -17,6 +17,8 @@ size = 10
 allocator = true
 [const_fold]
 size = 22
+# Some routes recurse as deep as the tree is long, and have no stack for the larger one.
+routes = 20
 allocator = true
 [qsort]
 size = 6000000
