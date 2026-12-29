@@ -11,13 +11,15 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-const USAGE: &str = "usage: bench-harness all|build|check|measure [--out DIR] [--rounds N] [--extra-rounds N] [--cpu N] [--only PROGRAM,...]";
+const USAGE: &str = "usage: bench-harness all|build|check|measure [--out DIR] [--rounds N] [--extra-rounds N] [--cpu N] [--minutes N] [--only PROGRAM,...]";
 
 struct Options {
     out: PathBuf,
     rounds: usize,
     extra_rounds: usize,
     cpu: usize,
+    /// How long the measuring may take: a round that would not fit is not begun.
+    minutes: f64,
     only: Option<Vec<String>>,
 }
 
@@ -89,7 +91,14 @@ fn root() -> PathBuf {
 fn main() {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| fail(USAGE));
-    let mut options = Options { out: root().join("target/results"), rounds: 11, extra_rounds: 5, cpu: 2, only: None };
+    let mut options = Options {
+        out: root().join("target/results"),
+        rounds: 11,
+        extra_rounds: 5,
+        cpu: 2,
+        minutes: f64::INFINITY,
+        only: None,
+    };
     while let Some(flag) = args.next() {
         let value = args.next().unwrap_or_else(|| fail(&format!("{flag} needs a value\n{USAGE}")));
         let number = || value.parse().unwrap_or_else(|_| fail(&format!("{flag}: {value:?} is not a number")));
@@ -98,6 +107,10 @@ fn main() {
             "--rounds" => options.rounds = number(),
             "--extra-rounds" => options.extra_rounds = number(),
             "--cpu" => options.cpu = number(),
+            "--minutes" => {
+                options.minutes =
+                    value.parse().unwrap_or_else(|_| fail(&format!("--minutes: {value:?} is not a number")))
+            }
             "--only" => options.only = Some(value.split(',').map(str::to_owned).collect()),
             _ => fail(&format!("unknown option {flag}\n{USAGE}")),
         }
@@ -320,6 +333,74 @@ fn temperature() -> f64 {
     hottest
 }
 
+/// The share of one processor above which another process spoils a round.
+const DISTURBANCE: f64 = 0.05;
+
+/// What every process on the machine has used of a processor so far, by process id and start
+/// time; this process left out.
+struct Usage {
+    at: Instant,
+    processes: BTreeMap<(u32, u64), Used>,
+}
+
+struct Used {
+    name: String,
+    /// Clock ticks of the process itself.
+    own: u64,
+    /// Clock ticks of its children that ended, over their whole lives.
+    ended_children: u64,
+}
+
+fn usage() -> Usage {
+    let mut processes = BTreeMap::new();
+    for entry in std::fs::read_dir("/proc").expect("Linux has /proc").flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        if pid == std::process::id() {
+            continue;
+        }
+        // A process that ended since the folder was listed has nothing to read.
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
+        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else { continue };
+        let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        let field = |i: usize| fields[i].parse::<u64>().unwrap_or(0);
+        // Fields 14 to 17 of proc(5): user and system time, and the same of reaped children.
+        let used = Used {
+            name: stat[open + 1..close].to_owned(),
+            own: field(11) + field(12),
+            ended_children: field(13) + field(14),
+        };
+        processes.insert((pid, field(19)), used);
+    }
+    Usage { at: Instant::now(), processes }
+}
+
+/// The processes that used a processor since `before`, with the share of one they used, the
+/// busiest first; those that ended since are one entry together.
+fn others_since(before: &Usage) -> Vec<(String, u32, f64)> {
+    let now = usage();
+    // SAFETY: sysconf reads a constant of the system.
+    let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    let elapsed = now.at.duration_since(before.at).as_secs_f64();
+    let share = |ticks: u64| ticks as f64 / per_second / elapsed;
+    let mut others = Vec::new();
+    let mut ended = 0;
+    for (key, used) in &now.processes {
+        let (own, children) = before.processes.get(key).map_or((0, 0), |e| (e.own, e.ended_children));
+        others.push((used.name.clone(), key.0, share(used.own.saturating_sub(own))));
+        ended += used.ended_children.saturating_sub(children);
+    }
+    // Who reaps a process is charged for its whole life: what it had used before is taken off.
+    let earlier: u64 = before
+        .processes
+        .iter()
+        .filter(|(k, _)| !now.processes.contains_key(k))
+        .map(|(_, e)| e.own + e.ended_children)
+        .sum();
+    others.push(("processes that ended".to_owned(), 0, share(ended.saturating_sub(earlier))));
+    others.sort_by(|a, b| b.2.total_cmp(&a.2));
+    others
+}
+
 /// The sides a program is run on: all of them, or in the main rounds only the main table's.
 fn sides(program: &Program, extra: bool) -> impl Iterator<Item = &'static Side> + '_ {
     SIDES.iter().filter(move |s| s.main || (extra && (!s.allocator || program.allocator)))
@@ -379,7 +460,21 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
     let mut expected: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
     let mut calls = std::fs::File::create(options.out.join("boundary.jsonl")).expect("a writable results directory");
     let mut boundary: Vec<(String, Vec<f64>, Vec<f64>)> = Vec::new();
-    for round in 0..options.rounds {
+    let mut rounds = std::fs::File::create(options.out.join("rounds.jsonl")).expect("a writable results directory");
+    let begun = Instant::now();
+    let (mut round, mut attempt, mut longest) = (0, 0, 0.0f64);
+    while round < options.rounds {
+        if begun.elapsed().as_secs_f64() + longest > options.minutes * 60.0 {
+            eprintln!("the time given is up after {round} of {} rounds", options.rounds);
+            break;
+        }
+        attempt += 1;
+        let before = usage();
+        let state = json!({
+            "loadavg": sys("/proc/loadavg"), "mhz": frequency(options.cpu), "celsius": temperature(),
+            "at": unix_seconds(),
+        });
+        let (mut lines, mut kept_runs, mut kept_calls) = (Vec::new(), Vec::new(), String::new());
         for program in programs {
             // Each round starts with another side, so that none always follows the same one.
             let mut order: Vec<&Side> = sides(program, round < options.extra_rounds).collect();
@@ -391,20 +486,58 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
                     fail(&format!("{} on {} printed something else than the runs before it", program.name, side.name));
                 }
                 let load = sys("/proc/loadavg").unwrap_or_default();
-                let line = json!({
-                    "round": round, "program": program.name, "size": program.size, "side": side.name,
+                let mut line = json!({
+                    "round": round, "attempt": attempt, "program": program.name, "size": program.size, "side": side.name,
                     "seconds": run.seconds, "cpu_seconds": run.cpu_seconds, "peak_kib": run.peak_kib,
                     "mhz": run.mhz, "celsius": run.celsius, "loadavg": load,
                     "output": String::from_utf8_lossy(&run.output).trim_end(),
                 });
-                writeln!(raw, "{line}").expect("a writable results file");
-                results.entry((program.name.clone(), side.name)).or_default().push((run.seconds, run.peak_kib));
+                line["kept"] = Value::Null;
+                lines.push(line);
+                kept_runs.push(((program.name.clone(), side.name), (run.seconds, run.peak_kib)));
             }
         }
         if options.only.is_none() {
             let output = run(&[built.boundary.clone()], 1, options.cpu).output;
-            calls.write_all(&output).expect("a writable results file");
-            for (i, line) in String::from_utf8(output).expect("JSON is UTF-8").lines().enumerate() {
+            kept_calls = String::from_utf8(output).expect("JSON is UTF-8");
+        }
+        let others = others_since(&before);
+        let kept = others.first().is_none_or(|busiest| busiest.2 <= DISTURBANCE);
+        let took = before.at.elapsed().as_secs_f64();
+        longest = longest.max(took);
+        let busiest: Vec<Value> = others
+            .iter()
+            .take(5)
+            .map(|(name, pid, share)| json!({"process": name, "pid": pid, "share_of_a_processor": share}))
+            .collect();
+        writeln!(
+            rounds,
+            "{}",
+            json!({
+                "round": round, "attempt": attempt, "kept": kept, "seconds": took, "before": state,
+                "others": busiest, "others_together": others.iter().map(|o| o.2).sum::<f64>(),
+            })
+        )
+        .expect("a writable results file");
+        for mut line in lines {
+            line["kept"] = kept.into();
+            writeln!(raw, "{line}").expect("a writable results file");
+        }
+        if !kept {
+            let (name, pid, share) = &others[0];
+            eprintln!(
+                "round {} is repeated: {name} ({pid}) used {:.0} % of a processor beside it",
+                round + 1,
+                share * 100.0
+            );
+            continue;
+        }
+        for (key, run) in kept_runs {
+            results.entry(key).or_default().push(run);
+        }
+        if options.only.is_none() {
+            calls.write_all(kept_calls.as_bytes()).expect("a writable results file");
+            for (i, line) in kept_calls.lines().enumerate() {
                 let line: Value = serde_json::from_str(line).expect("the boundary program prints JSON");
                 let number = |key: &str| line[key][0].as_f64().expect("a repetition's nanoseconds");
                 if round == 0 {
@@ -415,6 +548,10 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
             }
         }
         eprintln!("round {} of {} done", round + 1, options.rounds);
+        round += 1;
+    }
+    if round == 0 {
+        fail("no round was kept: every one had another process at work beside it");
     }
     let mut tables = tables(programs, &results);
     if !boundary.is_empty() {
@@ -485,6 +622,17 @@ fn tables(programs: &[Program], results: &BTreeMap<(String, &str), Vec<(f64, i64
     text
 }
 
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock after 1970").as_secs()
+}
+
+/// The command by which Lake compiled a program's C, as its trace holds it.
+fn native_compile_command() -> Value {
+    let trace = read(&root().join("lean/.lake/build/ir/Bench/Json.c.o.export.trace"));
+    let trace: Value = serde_json::from_str(&trace).expect("Lake's trace is JSON");
+    trace["log"][0]["message"].clone()
+}
+
 /// The machine, the versions and the settings the numbers belong to.
 fn environment(options: &Options) -> Value {
     let tool = |program: &Path, args: &[&str]| {
@@ -522,6 +670,16 @@ fn environment(options: &Options) -> Value {
         "lungo": tool(Path::new("git"), &["-C", &root().to_string_lossy(), "describe", "--always", "--dirty", "--tags"]),
         "lungo_commit": tool(Path::new("git"), &["-C", &root().to_string_lossy(), "rev-parse", "HEAD"]),
         "released_lungo": "1.132.0",
+        "native_compile_command": native_compile_command(),
+        "rustflags": std::env::var("RUSTFLAGS").ok(),
+        "cargo_profile": read(&root().join("Cargo.toml")),
+        "cpu_max_khz": cpu("cpufreq/scaling_max_freq"),
+        "cpu_min_khz": cpu("cpufreq/scaling_min_freq"),
+        "idle_driver": sys("/sys/devices/system/cpu/cpuidle/current_driver"),
+        "smt": sys("/sys/devices/system/cpu/smt/control"),
+        "kernel_command_line": sys("/proc/cmdline"),
+        "transparent_huge_pages": sys("/sys/kernel/mm/transparent_hugepage/enabled"),
+        "aslr": sys("/proc/sys/kernel/randomize_va_space"),
         "settings": {
             "native": "lake build, buildType release: leanc -O3 -DNDEBUG, mimalloc as Lean ships it",
             "lungo-rust": "cargo build --release, opt-level 3, Cargo's other defaults (16 codegen units, thin-local LTO), the system's allocator",
