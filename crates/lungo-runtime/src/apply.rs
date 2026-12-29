@@ -8,6 +8,8 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+use std::mem::MaybeUninit;
+
 use crate::object::*;
 
 type Fn1 = unsafe extern "C" fn(Obj) -> Obj;
@@ -101,6 +103,34 @@ unsafe fn fix_args(f: Obj, args: &[Obj]) -> Obj {
     }
 }
 
+/// Calls the function of `f` with its fixed arguments followed by `args`, which are all it lacks.
+///
+/// The call consumes `args`, and a reference of its own to each fixed argument with `share`, or
+/// else the closure's: the caller then frees `f` without them. The arguments are put together on
+/// the stack, and in memory of their own only for a function that takes them as an array.
+#[inline]
+unsafe fn call(f: Obj, args: &[Obj], share: bool) -> Obj {
+    unsafe {
+        let fixed = std::slice::from_raw_parts(lean_closure_arg_cptr(f), lean_closure_num_fixed(f) as usize);
+        let arity = fixed.len() + args.len();
+        debug_assert_eq!(arity, lean_closure_arity(f) as usize);
+        if share {
+            for v in fixed {
+                lean_inc(*v);
+            }
+        }
+        if arity <= LEAN_CLOSURE_MAX_ARGS {
+            let mut all = [const { MaybeUninit::<Obj>::uninit() }; LEAN_CLOSURE_MAX_ARGS];
+            for (slot, v) in all.iter_mut().zip(fixed.iter().chain(args)) {
+                slot.write(*v);
+            }
+            curry(lean_closure_fun(f), std::slice::from_raw_parts_mut(all.as_mut_ptr().cast(), arity))
+        } else {
+            curry(lean_closure_fun(f), &mut [fixed, args].concat())
+        }
+    }
+}
+
 /// Applies the closure `f` to `args`, consuming `f` and the arguments.
 pub unsafe fn lean_apply_n(f: Obj, args: &[Obj]) -> Obj {
     unsafe {
@@ -115,18 +145,8 @@ pub unsafe fn lean_apply_n(f: Obj, args: &[Obj]) -> Obj {
         let arity = lean_closure_arity(f);
         let fixed = lean_closure_num_fixed(f);
         if arity == fixed + n {
-            let mut all = Vec::with_capacity(arity as usize);
-            let source = lean_closure_arg_cptr(f);
             let exclusive = lean_is_exclusive(f) && arity as usize <= LEAN_CLOSURE_MAX_ARGS;
-            for i in 0..fixed as usize {
-                let v = *source.add(i);
-                if !exclusive {
-                    lean_inc(v);
-                }
-                all.push(v);
-            }
-            all.extend_from_slice(args);
-            let r = curry(lean_closure_fun(f), &mut all);
+            let r = call(f, args, !exclusive);
             if exclusive {
                 // The fixed arguments were moved into the call.
                 lean_free_object(f);
@@ -135,18 +155,10 @@ pub unsafe fn lean_apply_n(f: Obj, args: &[Obj]) -> Obj {
             }
             r
         } else if arity < fixed + n {
-            let first = (arity - fixed) as usize;
-            let mut all = Vec::with_capacity(arity as usize);
-            let source = lean_closure_arg_cptr(f);
-            for i in 0..fixed as usize {
-                let v = *source.add(i);
-                lean_inc(v);
-                all.push(v);
-            }
-            all.extend_from_slice(&args[..first]);
-            let new_f = curry(lean_closure_fun(f), &mut all);
+            let (first, rest) = args.split_at((arity - fixed) as usize);
+            let new_f = call(f, first, true);
             lean_dec_ref(f);
-            lean_apply_n(new_f, &args[first..])
+            lean_apply_n(new_f, rest)
         } else {
             fix_args(f, args)
         }
@@ -184,4 +196,165 @@ apply_k!(lean_apply_16, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, 
 /// Applies `f` to more than 16 arguments.
 pub unsafe fn lean_apply_m(f: Obj, args: &[Obj]) -> Obj {
     unsafe { lean_apply_n(f, args) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Functions of 1 to 16 objects, each returning the array of them.
+    macro_rules! arrays {
+        ($($name:ident($($a:ident),+);)+) => {
+            $(
+                #[allow(clippy::too_many_arguments)]
+                unsafe extern "C" fn $name($($a: Obj),+) -> Obj {
+                    unsafe { array(&[$($a),+]) }
+                }
+            )+
+            const FEW: [*const (); 16] = [$($name as *const ()),+];
+        };
+    }
+
+    arrays! {
+        f1(a1);
+        f2(a1, a2);
+        f3(a1, a2, a3);
+        f4(a1, a2, a3, a4);
+        f5(a1, a2, a3, a4, a5);
+        f6(a1, a2, a3, a4, a5, a6);
+        f7(a1, a2, a3, a4, a5, a6, a7);
+        f8(a1, a2, a3, a4, a5, a6, a7, a8);
+        f9(a1, a2, a3, a4, a5, a6, a7, a8, a9);
+        f10(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10);
+        f11(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
+        f12(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12);
+        f13(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13);
+        f14(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+        f15(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+        f16(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16);
+    }
+
+    /// The same for `N` objects passed as an array.
+    unsafe extern "C" fn many<const N: usize>(args: *mut Obj) -> Obj {
+        unsafe { array(std::slice::from_raw_parts(args, N)) }
+    }
+
+    unsafe fn array(items: &[Obj]) -> Obj {
+        unsafe {
+            let r = lean_alloc_array(items.len(), items.len());
+            for (i, o) in items.iter().enumerate() {
+                lean_array_set_core(r, i, *o);
+            }
+            r
+        }
+    }
+
+    fn function(arity: usize) -> *const () {
+        match arity {
+            1..=16 => FEW[arity - 1],
+            17 => many::<17> as *const (),
+            18 => many::<18> as *const (),
+            40 => many::<40> as *const (),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Takes the closure `next` it captures and one argument, which it drops, and returns `next`.
+    unsafe extern "C" fn then(next: Obj, arg: Obj) -> Obj {
+        unsafe { lean_dec(arg) };
+        next
+    }
+
+    /// A closure over `items`, whose references it takes.
+    unsafe fn closure(fun: *const (), arity: usize, items: &[Obj]) -> Obj {
+        unsafe {
+            let f = lean_alloc_closure(fun, arity as u32, items.len() as u32);
+            for (i, o) in items.iter().enumerate() {
+                lean_closure_set(f, i as u32, *o);
+            }
+            f
+        }
+    }
+
+    unsafe fn counts(objects: &[Obj]) -> Vec<i32> {
+        objects.iter().map(|o| unsafe { get_rc(*o) }).collect()
+    }
+
+    /// TEST0418: a call passes the captured and given arguments in order and leaves each owned once
+    ///
+    /// For each arity and split into captured and given arguments, called in one step and in two,
+    /// with a closure nothing else holds and one that is held elsewhere.
+    #[test]
+    fn test0418_a_call_passes_the_arguments_in_order_and_leaves_each_owned_once() {
+        unsafe {
+            for arity in (1..=18).chain([40]) {
+                // One reference to each argument is the test's own.
+                let objects: Vec<Obj> = (0..arity).map(|i| lean_mk_string(&i.to_string())).collect();
+                let give = |items: &[Obj]| items.iter().for_each(|o| lean_inc(*o));
+                let check = |r: Obj, f: Option<(Obj, usize)>, what: &str| {
+                    assert_eq!(lean_array_size(r), arity, "{what}");
+                    for (i, o) in objects.iter().enumerate() {
+                        assert_eq!(lean_array_get_core(r, i), *o, "{what}: argument {i}");
+                    }
+                    let held = f.map_or(0, |(_, fixed)| fixed);
+                    let owned: Vec<i32> = (0..arity).map(|i| 2 + (i < held) as i32).collect();
+                    assert_eq!(counts(&objects), owned, "{what}: references while the result is held");
+                    lean_dec(r);
+                    if let Some((f, _)) = f {
+                        assert_eq!(get_rc(f), 1, "{what}: references to the closure");
+                        lean_dec(f);
+                    }
+                    assert_eq!(counts(&objects), vec![1; arity], "{what}: references at the end");
+                };
+                for fixed in 0..arity {
+                    for shared in [false, true] {
+                        let what = format!("arity {arity}, {fixed} captured, shared: {shared}");
+                        let make = || {
+                            give(&objects[..fixed]);
+                            let f = closure(function(arity), arity, &objects[..fixed]);
+                            if shared {
+                                lean_inc(f);
+                            }
+                            f
+                        };
+                        let held = |f| shared.then_some((f, fixed));
+
+                        let f = make();
+                        give(&objects[fixed..]);
+                        check(lean_apply_n(f, &objects[fixed..]), held(f), &what);
+
+                        // Too few arguments, then the rest.
+                        for split in fixed + 1..arity {
+                            let f = make();
+                            give(&objects[fixed..]);
+                            let partial = lean_apply_n(f, &objects[fixed..split]);
+                            assert_eq!(lean_closure_num_fixed(partial) as usize, split, "{what}");
+                            check(lean_apply_n(partial, &objects[split..]), held(f), &format!("{what}, {split} first"));
+                        }
+
+                        // One argument too many: the first function returns the closure of the rest.
+                        let next = make();
+                        let outer = closure(then as *const (), 2, &[next]);
+                        if shared {
+                            lean_inc(outer);
+                        }
+                        let first = lean_mk_string("first");
+                        lean_inc(first);
+                        give(&objects[fixed..]);
+                        let mut args = vec![first];
+                        args.extend_from_slice(&objects[fixed..]);
+                        let r = lean_apply_n(outer, &args);
+                        assert_eq!(get_rc(first), 1, "{what}, one too many");
+                        lean_dec(first);
+                        if shared {
+                            assert_eq!(get_rc(outer), 1, "{what}, one too many");
+                            lean_dec(outer);
+                        }
+                        check(r, held(next), &format!("{what}, one too many"));
+                    }
+                }
+                objects.iter().for_each(|o| lean_dec(*o));
+            }
+        }
+    }
 }

@@ -610,6 +610,7 @@ def pos (v : Val) : PrimM String.Pos.Raw := return ⟨← nat v⟩
 def stringPrims : List (String × Prim) := [
   ("lean_string_length", unary fun s => do mkNat (← str s).length),
   ("lean_string_utf8_byte_size", unary fun s => do mkNat (← str s).utf8ByteSize),
+  ("lean_string_to_utf8", unary fun s => do alloc (.byteArray (← str s).toUTF8)),
   ("lean_string_append", binary fun s t => do mkStr ((← str s) ++ (← str t))),
   ("lean_string_push", binary fun s c => do mkStr ((← str s).push (← char c))),
   ("lean_string_dec_eq", binary fun s t => do return bool ((← str s) == (← str t))),

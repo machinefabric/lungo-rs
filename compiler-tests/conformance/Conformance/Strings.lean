@@ -18,6 +18,14 @@ def positions (s : String) : List (Nat × Char) := Id.run do
     p := p.next s
   return out.reverse
 
+/-- Characters at both ends of each length of UTF-8 encoding, 1 to 4 bytes. -/
+def lengths : List Char :=
+  ['\x00', 'a', '\x7f', '\u0080', 'é', '\u07ff', '\u0800', '€', '\uffff', Char.ofNat 0x10000, '𝄞', Char.ofNat 0x10ffff]
+
+/-- `s` with each character pushed to it: while `s` is used again, and to the string being built. -/
+def pushed (s : String) : List String :=
+  lengths.map s.push ++ [lengths.foldl String.push s, s]
+
 def main : IO Unit := do
   for s in samples do IO.println (describe s)
   IO.println (positions "aé€𝄞z")
@@ -36,3 +44,8 @@ def main : IO Unit := do
   IO.println ("  x y  ".trimAsciiStart.toString ++ "|" ++ "  x y  ".trimAsciiEnd.toString ++ "|")
   IO.println ((⟨1⟩ : String.Pos.Raw).get "abc", (⟨10⟩ : String.Pos.Raw).get "abc", (⟨2⟩ : String.Pos.Raw).get "héllo")
   IO.println ("Hello".map Char.toUpper, "Hello".foldl (fun n c => n + c.toNat) 0)
+  for s in ["", "ab", "é𝄞"] do
+    for t in pushed s do IO.println (repr t, t.length, t.utf8ByteSize, t.toUTF8, t.endPos.offset.byteIdx)
+  -- Long enough for the string to grow many times.
+  let long := (List.range 200).foldl (fun s i => lengths.foldl String.push (s.push (Char.ofNat (0x3b1 + i % 24)))) ""
+  IO.println (long.length, long.utf8ByteSize, hash long)

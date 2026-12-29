@@ -77,27 +77,25 @@ pub fn utf8_strlen(s: &[u8]) -> usize {
     r
 }
 
-/// Appends the UTF-8 encoding of `code` to `out`, as Lean's `push_unicode_scalar`.
-pub fn push_unicode_scalar(out: &mut Vec<u8>, code: u32) -> usize {
+/// The UTF-8 encoding of `code` and its length, as Lean's `push_unicode_scalar`.
+#[inline]
+fn encode_unicode_scalar(code: u32) -> ([u8; 4], usize) {
+    let tail = |shift: u32| ((code >> shift) & 0x3f) as u8 | 0x80;
     if code < 0x80 {
-        out.push(code as u8);
-        1
+        ([code as u8, 0, 0, 0], 1)
     } else if code < 0x800 {
-        out.push(((code >> 6) & 0x1f) as u8 | 0xc0);
-        out.push((code & 0x3f) as u8 | 0x80);
-        2
+        ([((code >> 6) & 0x1f) as u8 | 0xc0, tail(0), 0, 0], 2)
     } else if code < 0x10000 {
-        out.push(((code >> 12) & 0x0f) as u8 | 0xe0);
-        out.push(((code >> 6) & 0x3f) as u8 | 0x80);
-        out.push((code & 0x3f) as u8 | 0x80);
-        3
+        ([((code >> 12) & 0x0f) as u8 | 0xe0, tail(6), tail(0), 0], 3)
     } else {
-        out.push(((code >> 18) & 0x07) as u8 | 0xf0);
-        out.push(((code >> 12) & 0x3f) as u8 | 0x80);
-        out.push(((code >> 6) & 0x3f) as u8 | 0x80);
-        out.push((code & 0x3f) as u8 | 0x80);
-        4
+        ([((code >> 18) & 0x07) as u8 | 0xf0, tail(12), tail(6), tail(0)], 4)
     }
+}
+
+/// Appends the UTF-8 encoding of `code` to `out`.
+pub fn push_unicode_scalar(out: &mut Vec<u8>, code: u32) {
+    let (bytes, n) = encode_unicode_scalar(code);
+    out.extend_from_slice(&bytes[..n]);
 }
 
 /// Decodes the scalar value at `i` of `s` (`lean_string_utf8_get_core`).
@@ -198,23 +196,28 @@ fn mk_capacity(sz: usize) -> usize {
 }
 
 /// Ensures the exclusive string `o` can hold `extra` more bytes, reallocating if needed.
+#[inline]
 unsafe fn string_ensure_capacity(o: Obj, extra: usize) -> Obj {
     unsafe {
+        let needed = lean_string_size(o).checked_add(extra).unwrap_or_else(|| lean_internal_panic_overflow());
+        if needed > lean_string_capacity(o) { grow_string(o, needed) } else { o }
+    }
+}
+
+/// Moves the exclusive string `o` into one with room for `needed` bytes and for as many as it had.
+#[cold]
+#[inline(never)]
+unsafe fn grow_string(o: Obj, needed: usize) -> Obj {
+    unsafe {
         let sz = lean_string_size(o);
-        let cap = lean_string_capacity(o);
-        let needed = sz.checked_add(extra).unwrap_or_else(|| lean_internal_panic_overflow());
-        if needed > cap {
-            let new_cap = cap.checked_add(needed).unwrap_or_else(|| lean_internal_panic_overflow());
-            let r = lean_alloc_string(sz, new_cap, lean_string_len(o));
-            if lean_is_marked_linear_core(o) {
-                lean_mark_linear_core(r);
-            }
-            std::ptr::copy_nonoverlapping(lean_string_cstr(o), lean_string_cstr(r), sz);
-            lean_free_object(o);
-            r
-        } else {
-            o
+        let cap = lean_string_capacity(o).checked_add(needed).unwrap_or_else(|| lean_internal_panic_overflow());
+        let r = lean_alloc_string(sz, cap, lean_string_len(o));
+        if lean_is_marked_linear_core(o) {
+            lean_mark_linear_core(r);
         }
+        std::ptr::copy_nonoverlapping(lean_string_cstr(o), lean_string_cstr(r), sz);
+        lean_free_object(o);
+        r
     }
 }
 
@@ -304,10 +307,10 @@ pub mod externs {
             } else {
                 string_ensure_capacity(s, 5)
             };
-            let mut enc = Vec::with_capacity(4);
-            let consumed = push_unicode_scalar(&mut enc, c);
+            let (bytes, consumed) = encode_unicode_scalar(c);
             let data = lean_string_cstr(r);
-            std::ptr::copy_nonoverlapping(enc.as_ptr(), data.add(sz - 1), consumed);
+            // All 4 bytes, a move of one word: there is room for 5, and the zero below ends them.
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.add(sz - 1), bytes.len());
             *data.add(sz + consumed - 1) = 0;
             lean_string_set_size_len(r, sz + consumed, len + 1);
             r
@@ -612,10 +615,9 @@ pub mod externs {
                 n @ 1..=4 => n,
                 _ => 1,
             };
-            let mut enc = Vec::with_capacity(4);
-            push_unicode_scalar(&mut enc, c);
+            let (bytes, n) = encode_unicode_scalar(c);
             let end = (i + old).min(new_s.len());
-            new_s.splice(i..end, enc);
+            new_s.splice(i..end, bytes[..n].iter().copied());
             let r = lean_mk_string_unchecked(&new_s, len);
             if marked {
                 lean_mark_linear_core(r);
