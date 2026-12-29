@@ -275,7 +275,7 @@ fn run(command: &[PathBuf], size: u64, cpu: usize) -> Run {
         let sampler = scope.spawn(|| {
             let (mut mhz, mut samples, mut celsius) = (0.0, 0u32, 0.0f64);
             while !done.load(Ordering::Relaxed) {
-                std::thread::park_timeout(Duration::from_millis(200));
+                std::thread::park_timeout(Duration::from_millis(100));
                 if done.load(Ordering::Relaxed) && samples > 0 {
                     break;
                 }
@@ -379,6 +379,23 @@ fn busy_seconds(cpu: usize) -> [f64; 2] {
     let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
     [ticks[0] + ticks[1], ticks[2] + ticks[5] + ticks[6] + ticks[7]].map(|t| t as f64 / per_second)
 }
+
+/// What programs and the kernel took of each thread of the core since `before`, in shares of
+/// `took` seconds, the measured runs' `own` seconds left out.
+fn others_on_core(threads: &[usize], before: &[[f64; 2]], own: [f64; 2], took: f64) -> Vec<[f64; 2]> {
+    threads
+        .iter()
+        .zip(before)
+        .enumerate()
+        .map(|(i, (thread, before))| {
+            let now = busy_seconds(*thread);
+            std::array::from_fn(|k| (now[k] - before[k] - if i == 0 { own[k] } else { 0.0 }) / took)
+        })
+        .collect()
+}
+
+/// How often a run that did not meet the rules is made again at once.
+const REPEATS: usize = 3;
 
 /// Keeps this process itself off the measured core.
 fn leave(threads: &[usize]) {
@@ -525,7 +542,8 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
     let mut rounds = std::fs::File::create(options.out.join("rounds.jsonl")).expect("a writable results directory");
     let threads = core(options.cpu);
     leave(&threads);
-    let mut highest_clock = 0.0f64;
+    let mut seen: BTreeMap<(String, &str), Vec<f64>> = BTreeMap::new();
+    let mut all_clocks: Vec<f64> = Vec::new();
     let begun = Instant::now();
     let (mut round, mut attempt, mut longest) = (0, 0, 0.0f64);
     while round < options.rounds {
@@ -548,26 +566,51 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
             let first = round % order.len();
             order.rotate_left(first);
             for side in order {
-                let run = run(&(side.command)(built, &program.name), program.size, options.cpu);
-                if *expected.entry(&program.name).or_insert_with(|| run.output.clone()) != run.output {
-                    fail(&format!("{} on {} printed something else than the runs before it", program.name, side.name));
+                let key = (program.name.clone(), side.name);
+                for repeat in 0..=REPEATS {
+                    let core_before: Vec<[f64; 2]> = threads.iter().map(|t| busy_seconds(*t)).collect();
+                    let run = run(&(side.command)(built, &program.name), program.size, options.cpu);
+                    let on_core = others_on_core(
+                        &threads,
+                        &core_before,
+                        [run.user_seconds, run.cpu_seconds - run.user_seconds],
+                        run.seconds,
+                    );
+                    if *expected.entry(&program.name).or_insert_with(|| run.output.clone()) != run.output {
+                        fail(&format!(
+                            "{} on {} printed something else than the runs before it",
+                            program.name, side.name
+                        ));
+                    }
+                    own_seconds[0] += run.user_seconds;
+                    own_seconds[1] += run.cpu_seconds - run.user_seconds;
+                    // A shorter run is a few ticks and one reading of the clock: neither tells.
+                    let tells = run.seconds >= 0.5;
+                    let core_alone = !tells || on_core.iter().all(|s| s[0] + s[1] <= options.core_percent / 100.0);
+                    let clocks_of_side = seen.entry(key.clone()).or_default();
+                    // Until a side has runs of its own to compare with, every run before it serves.
+                    let usual = if clocks_of_side.len() >= 2 { &*clocks_of_side } else { &all_clocks };
+                    let clock_held = !tells || usual.is_empty() || run.mhz >= median(&mut usual.clone()) * CLOCK_KEPT;
+                    if tells {
+                        clocks.push(run.mhz);
+                        all_clocks.push(run.mhz);
+                        clocks_of_side.push(run.mhz);
+                    }
+                    let met = core_alone && clock_held;
+                    lines.push(json!({
+                        "round": round, "attempt": attempt, "repeat": repeat, "program": program.name,
+                        "size": program.size, "side": side.name, "seconds": run.seconds,
+                        "cpu_seconds": run.cpu_seconds, "peak_kib": run.peak_kib, "mhz": run.mhz,
+                        "celsius": run.celsius, "loadavg": sys("/proc/loadavg"),
+                        "others_on_core_programs_kernel": on_core, "core_alone": core_alone,
+                        "clock_held": clock_held, "kept": met,
+                        "output": String::from_utf8_lossy(&run.output).trim_end(),
+                    }));
+                    if met {
+                        kept_runs.push((key, (run.seconds, run.peak_kib)));
+                        break;
+                    }
                 }
-                own_seconds[0] += run.user_seconds;
-                own_seconds[1] += run.cpu_seconds - run.user_seconds;
-                // The clock of a shorter run is one reading, perhaps of an idle processor.
-                if run.seconds >= 0.5 {
-                    clocks.push(run.mhz);
-                }
-                let load = sys("/proc/loadavg").unwrap_or_default();
-                let mut line = json!({
-                    "round": round, "attempt": attempt, "program": program.name, "size": program.size, "side": side.name,
-                    "seconds": run.seconds, "cpu_seconds": run.cpu_seconds, "peak_kib": run.peak_kib,
-                    "mhz": run.mhz, "celsius": run.celsius, "loadavg": load,
-                    "output": String::from_utf8_lossy(&run.output).trim_end(),
-                });
-                line["kept"] = Value::Null;
-                lines.push(line);
-                kept_runs.push(((program.name.clone(), side.name), (run.seconds, run.peak_kib)));
             }
         }
         if options.only.is_none() {
@@ -578,31 +621,12 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
         }
         let others = others_since(&before);
         let took = before.at.elapsed().as_secs_f64();
-        // Of each thread of the core, what programs took and what the kernel took, this round's own
-        // runs left out.
-        let on_core: Vec<[f64; 2]> = threads
-            .iter()
-            .zip(&core_before)
-            .enumerate()
-            .map(|(i, (thread, before))| {
-                let now = busy_seconds(*thread);
-                std::array::from_fn(|k| (now[k] - before[k] - if i == 0 { own_seconds[k] } else { 0.0 }) / took)
-            })
-            .collect();
+        let on_core = others_on_core(&threads, &core_before, own_seconds, took);
         let core_alone = on_core.iter().all(|share| share[0] + share[1] <= options.core_percent / 100.0);
         let lowest = clocks.iter().copied().fold(f64::INFINITY, f64::min);
         let clock = if clocks.is_empty() { f64::NAN } else { median(&mut clocks) };
-        // Without a run long enough to tell, no clock is said to have fallen.
-        let clock_fell = lowest < clock * CLOCK_KEPT || clock < highest_clock * CLOCK_KEPT;
-        highest_clock = highest_clock.max(clock);
         let quiet = others.first().is_none_or(|busiest| busiest.2 <= DISTURBANCE);
-        let kept = core_alone && !clock_fell;
-        let rule = match (kept, quiet) {
-            (true, true) => "quiet: no other process used over 5 % of a processor",
-            (true, false) => "core: others were at work, none on the measured core, and the clock held",
-            (false, _) if clock_fell => "discarded: the clock fell",
-            (false, _) => "discarded: something else ran on the measured core",
-        };
+        let repeated = lines.iter().filter(|l| l["kept"] == false).count();
         longest = longest.max(took);
         let busiest: Vec<Value> = others
             .iter()
@@ -613,23 +637,14 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
             rounds,
             "{}",
             json!({
-                "round": round, "attempt": attempt, "kept": kept, "rule": rule, "seconds": took,
+                "round": round, "attempt": attempt, "quiet": quiet, "core_alone": core_alone, "runs_not_kept": repeated, "seconds": took,
                 "core": threads, "others_on_core_programs_kernel": on_core, "core_percent": options.core_percent, "clock_mhz": clock, "lowest_clock_mhz": lowest, "before": state,
                 "others": busiest, "others_together": others.iter().map(|o| o.2).sum::<f64>(),
             })
         )
         .expect("a writable results file");
-        for mut line in lines {
-            line["kept"] = kept.into();
-            line["rule"] = rule.into();
+        for line in lines {
             writeln!(raw, "{line}").expect("a writable results file");
-        }
-        if !kept {
-            eprintln!(
-                "round {} is repeated: {rule} (others on processors {threads:?}, [programs, kernel]: {on_core:.4?}; clock {clock:.0}, lowest {lowest:.0} MHz)",
-                round + 1
-            );
-            continue;
         }
         for (key, run) in kept_runs {
             results.entry(key).or_default().push(run);
@@ -646,7 +661,12 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
                 boundary[i].2.push(number("native_ns"));
             }
         }
-        eprintln!("round {} of {} kept, {rule}", round + 1, options.rounds);
+        eprintln!(
+            "round {} of {} done, {repeated} runs not kept, others together {:.2} of a processor",
+            round + 1,
+            options.rounds,
+            others.iter().map(|o| o.2).sum::<f64>()
+        );
         round += 1;
     }
     if round == 0 {
