@@ -160,3 +160,36 @@ fn test0417_pushing_a_character_allocates_only_the_string_it_grows_or_copies_int
         }
     }
 }
+
+/// TEST0419: comparing a small number with a large one, or two large ones, allocates nothing
+#[test]
+fn test0419_comparing_large_numbers_allocates_nothing() {
+    use lungo_runtime::int::{externs::*, lean_cstr_to_int};
+    use lungo_runtime::nat::{externs::*, lean_cstr_to_nat};
+    unsafe {
+        let ordered = [
+            lean_box(0),
+            lean_box(7),
+            lean_cstr_to_nat("18446744073709551616"),
+            lean_cstr_to_nat("18446744073709551617"),
+        ];
+        for (i, a) in ordered.iter().enumerate() {
+            for (j, b) in ordered.iter().enumerate() {
+                let (n, r) =
+                    allocations(|| (lean_nat_dec_lt(*a, *b), lean_nat_dec_le(*a, *b), lean_nat_dec_eq(*a, *b)));
+                assert_eq!(r, ((i < j) as u8, (i <= j) as u8, (i == j) as u8), "Nat {i} and {j}");
+                assert_eq!(n, 0, "Nat {i} and {j}");
+            }
+        }
+        let ordered = ["-18446744073709551616", "-2147483649", "-7", "0", "7", "2147483648", "18446744073709551616"]
+            .map(lean_cstr_to_int);
+        for (i, a) in ordered.iter().enumerate() {
+            for (j, b) in ordered.iter().enumerate() {
+                let (n, r) =
+                    allocations(|| (lean_int_dec_lt(*a, *b), lean_int_dec_le(*a, *b), lean_int_dec_eq(*a, *b)));
+                assert_eq!(r, ((i < j) as u8, (i <= j) as u8, (i == j) as u8), "Int {i} and {j}");
+                assert_eq!(n, 0, "Int {i} and {j}");
+            }
+        }
+    }
+}

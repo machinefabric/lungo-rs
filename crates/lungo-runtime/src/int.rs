@@ -157,11 +157,25 @@ big_paths! {
     }
 
     fn big_le(a1: Obj, a2: Obj) -> bool {
-        big(a1) <= big(a2)
+        // At least one is big, and its sign alone places it before or after every small number.
+        if a1.is_scalar() {
+            big_nonneg(a2)
+        } else if a2.is_scalar() {
+            !big_nonneg(a1)
+        } else {
+            mpz_value(a1) <= mpz_value(a2)
+        }
     }
 
     fn big_lt(a1: Obj, a2: Obj) -> bool {
-        big(a1) < big(a2)
+        // At least one is big, and its sign alone places it before or after every small number.
+        if a1.is_scalar() {
+            big_nonneg(a2)
+        } else if a2.is_scalar() {
+            !big_nonneg(a1)
+        } else {
+            mpz_value(a1) < mpz_value(a2)
+        }
     }
 
     fn big_nonneg(a: Obj) -> bool {

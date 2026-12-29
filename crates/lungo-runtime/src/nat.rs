@@ -151,11 +151,13 @@ big_paths! {
     }
 
     fn big_le(a1: Obj, a2: Obj) -> bool {
-        big(a1) <= big(a2)
+        // At least one is big, and it is greater than every small number.
+        a1.is_scalar() || (!a2.is_scalar() && mpz_value(a1) <= mpz_value(a2))
     }
 
     fn big_lt(a1: Obj, a2: Obj) -> bool {
-        big(a1) < big(a2)
+        // At least one is big, and it is greater than every small number.
+        a1.is_scalar() || (!a2.is_scalar() && mpz_value(a1) < mpz_value(a2))
     }
 
     fn big_land(a1: Obj, a2: Obj) -> Obj {
