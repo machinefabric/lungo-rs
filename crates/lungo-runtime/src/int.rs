@@ -4,8 +4,11 @@
 //! [[`LEAN_MIN_SMALL_INT`], [`LEAN_MAX_SMALL_INT`]] and a big-number object otherwise. Scalars
 //! use Lean's encoding `lean_box((unsigned)(int)n)`, so non-negative small integers share the
 //! representation of the equal `Nat`.
+//!
+//! As for `Nat` (see [`crate::nat`]), a primitive's own body holds the case of small operands, and
+//! what is left is a function of its own that is never inlined.
 
-use crate::nat::{lean_nat_succ, nat_from_bigint};
+use crate::nat::{big_paths, big_word, nat_from_bigint, nat_to_bigint};
 use crate::object::*;
 use num_bigint::{BigInt, Sign};
 use num_integer::Integer;
@@ -29,9 +32,16 @@ pub fn lean_scalar_to_int(a: Obj) -> i32 {
     if usize::BITS == 64 { lean_unbox(a) as u32 as i32 } else { (a.addr() as i32) >> 1 }
 }
 
+/// The big-number object of an integer outside the small range.
+#[cold]
+#[inline(never)]
+fn big_int64(n: i64) -> Obj {
+    alloc_mpz(BigInt::from(n))
+}
+
 #[inline(always)]
 pub fn lean_int64_to_int(n: i64) -> Obj {
-    if (LEAN_MIN_SMALL_INT..=LEAN_MAX_SMALL_INT).contains(&n) { box_int(n as i32) } else { alloc_mpz(BigInt::from(n)) }
+    if (LEAN_MIN_SMALL_INT..=LEAN_MAX_SMALL_INT).contains(&n) { box_int(n as i32) } else { big_int64(n) }
 }
 
 #[inline(always)]
@@ -58,27 +68,6 @@ pub fn lean_cstr_to_int(s: &str) -> Obj {
     int_from_bigint(v)
 }
 
-/// Converts an owned, non-negative big `Int` to a `Nat`.
-pub unsafe fn lean_big_int_to_nat(a: Obj) -> Obj {
-    unsafe {
-        let v = mpz_value(a).clone();
-        lean_dec(a);
-        nat_from_bigint(v)
-    }
-}
-
-/// Converts an owned, non-negative `Int` to a `Nat`.
-pub unsafe fn lean_int_to_nat(a: Obj) -> Obj {
-    if a.is_scalar() {
-        if lean_scalar_to_int(a) < 0 {
-            lean_internal_panic("negative Int converted to Nat");
-        }
-        a
-    } else {
-        unsafe { lean_big_int_to_nat(a) }
-    }
-}
-
 #[inline]
 unsafe fn big(o: Obj) -> BigInt {
     unsafe { int_to_bigint(o) }
@@ -103,6 +92,83 @@ fn emod(n: &BigInt, d: &BigInt) -> BigInt {
     if r.sign() == Sign::Minus { if d.sign() == Sign::Plus { r + d } else { r - d } } else { r }
 }
 
+big_paths! {
+    /// The absolute value of a big `Int`, as a `Nat`, whose small range is wider.
+    fn big_abs(i: Obj) -> Obj {
+        nat_from_bigint(BigInt::from(mpz_value(i).magnitude().clone()))
+    }
+
+    fn big_neg(a: Obj) -> Obj {
+        int_from_bigint(-mpz_value(a))
+    }
+
+    /// `-(a + 1)` for an owned `Nat` that is not a small `Int`.
+    fn big_neg_succ(a: Obj) -> Obj {
+        let r = int_from_bigint(-(nat_to_bigint(a) + 1u32));
+        lean_dec(a);
+        r
+    }
+
+    fn big_add(a1: Obj, a2: Obj) -> Obj {
+        int_from_bigint(big(a1) + big(a2))
+    }
+
+    fn big_sub(a1: Obj, a2: Obj) -> Obj {
+        int_from_bigint(big(a1) - big(a2))
+    }
+
+    fn big_mul(a1: Obj, a2: Obj) -> Obj {
+        int_from_bigint(big(a1) * big(a2))
+    }
+
+    fn big_div(a1: Obj, a2: Obj) -> Obj {
+        let d = big(a2);
+        if d.is_zero() { lean_box(0) } else { int_from_bigint(tdiv(&big(a1), &d)) }
+    }
+
+    fn big_mod(a1: Obj, a2: Obj) -> Obj {
+        let d = big(a2);
+        if d.is_zero() {
+            lean_inc(a1);
+            a1
+        } else {
+            int_from_bigint(tmod(&big(a1), &d))
+        }
+    }
+
+    fn big_ediv(a1: Obj, a2: Obj) -> Obj {
+        let d = big(a2);
+        if d.is_zero() { lean_box(0) } else { int_from_bigint(ediv(&big(a1), &d)) }
+    }
+
+    fn big_emod(a1: Obj, a2: Obj) -> Obj {
+        let d = big(a2);
+        if d.is_zero() {
+            lean_inc(a1);
+            a1
+        } else {
+            int_from_bigint(emod(&big(a1), &d))
+        }
+    }
+
+    fn big_eq(a1: Obj, a2: Obj) -> bool {
+        // Canonical representation: a scalar never equals a big number.
+        !a1.is_scalar() && !a2.is_scalar() && mpz_value(a1) == mpz_value(a2)
+    }
+
+    fn big_le(a1: Obj, a2: Obj) -> bool {
+        big(a1) <= big(a2)
+    }
+
+    fn big_lt(a1: Obj, a2: Obj) -> bool {
+        big(a1) < big(a2)
+    }
+
+    fn big_nonneg(a: Obj) -> bool {
+        mpz_value(a).sign() != Sign::Minus
+    }
+}
+
 pub mod externs {
     use super::*;
 
@@ -110,18 +176,17 @@ pub mod externs {
         fn lean_nat_to_int(a: obj) -> obj {
             if a.is_scalar() {
                 let v = lean_unbox(a);
-                if v as u64 <= LEAN_MAX_SMALL_INT as u64 { a } else { alloc_mpz(BigInt::from(v)) }
+                if v as u64 <= LEAN_MAX_SMALL_INT as u64 { a } else { big_word(v as u64) }
             } else {
                 a
             }
         }
 
         fn lean_nat_abs(i: b_obj) -> obj {
-            if lean_int_dec_lt(i, lean_box(0)) != 0 {
-                lean_int_to_nat(lean_int_neg(i))
+            if i.is_scalar() {
+                lean_box(lean_scalar_to_int(i).unsigned_abs() as usize)
             } else {
-                lean_inc(i);
-                lean_int_to_nat(i)
+                big_abs(i)
             }
         }
 
@@ -129,24 +194,24 @@ pub mod externs {
             if a.is_scalar() {
                 lean_int64_to_int(-lean_scalar_to_int64(a))
             } else {
-                int_from_bigint(-mpz_value(a))
+                big_neg(a)
             }
         }
 
         fn lean_int_neg_succ_of_nat(a: obj) -> obj {
-            let s = lean_nat_succ(a);
-            lean_dec(a);
-            let i = lean_nat_to_int(s);
-            let r = lean_int_neg(i);
-            lean_dec(i);
-            r
+            if a.is_scalar() && lean_unbox(a) as u64 <= LEAN_MAX_SMALL_INT as u64 {
+                // `-(n + 1)` is `!n`, and is small when `n` is: the range has one more below zero.
+                box_int(!(lean_unbox(a) as i32))
+            } else {
+                big_neg_succ(a)
+            }
         }
 
         fn lean_int_add(a1: b_obj, a2: b_obj) -> obj {
             if a1.is_scalar() && a2.is_scalar() {
                 lean_int64_to_int(lean_scalar_to_int64(a1) + lean_scalar_to_int64(a2))
             } else {
-                int_from_bigint(big(a1) + big(a2))
+                big_add(a1, a2)
             }
         }
 
@@ -154,7 +219,7 @@ pub mod externs {
             if a1.is_scalar() && a2.is_scalar() {
                 lean_int64_to_int(lean_scalar_to_int64(a1) - lean_scalar_to_int64(a2))
             } else {
-                int_from_bigint(big(a1) - big(a2))
+                big_sub(a1, a2)
             }
         }
 
@@ -162,7 +227,7 @@ pub mod externs {
             if a1.is_scalar() && a2.is_scalar() {
                 lean_int64_to_int(lean_scalar_to_int64(a1) * lean_scalar_to_int64(a2))
             } else {
-                int_from_bigint(big(a1) * big(a2))
+                big_mul(a1, a2)
             }
         }
 
@@ -171,8 +236,7 @@ pub mod externs {
                 let (v1, v2) = (lean_scalar_to_int64(a1), lean_scalar_to_int64(a2));
                 if v2 == 0 { lean_box(0) } else { lean_int64_to_int(v1 / v2) }
             } else {
-                let d = big(a2);
-                if d.is_zero() { lean_box(0) } else { int_from_bigint(tdiv(&big(a1), &d)) }
+                big_div(a1, a2)
             }
         }
 
@@ -187,13 +251,7 @@ pub mod externs {
                 let (v1, v2) = (lean_scalar_to_int64(a1), lean_scalar_to_int64(a2));
                 if v2 == 0 { a1 } else { lean_int64_to_int(v1 % v2) }
             } else {
-                let d = big(a2);
-                if d.is_zero() {
-                    lean_inc(a1);
-                    a1
-                } else {
-                    int_from_bigint(tmod(&big(a1), &d))
-                }
+                big_mod(a1, a2)
             }
         }
 
@@ -210,8 +268,7 @@ pub mod externs {
                     lean_int64_to_int(q)
                 }
             } else {
-                let d = big(a2);
-                if d.is_zero() { lean_box(0) } else { int_from_bigint(ediv(&big(a1), &d)) }
+                big_ediv(a1, a2)
             }
         }
 
@@ -228,24 +285,15 @@ pub mod externs {
                     lean_int64_to_int(r)
                 }
             } else {
-                let d = big(a2);
-                if d.is_zero() {
-                    lean_inc(a1);
-                    a1
-                } else {
-                    int_from_bigint(emod(&big(a1), &d))
-                }
+                big_emod(a1, a2)
             }
         }
 
         fn lean_int_dec_eq(a1: b_obj, a2: b_obj) -> u8 {
             if a1.is_scalar() && a2.is_scalar() {
                 (a1 == a2) as u8
-            } else if a1.is_scalar() || a2.is_scalar() {
-                // Canonical representation: a scalar never equals a big number.
-                0
             } else {
-                (mpz_value(a1) == mpz_value(a2)) as u8
+                big_eq(a1, a2) as u8
             }
         }
 
@@ -253,7 +301,7 @@ pub mod externs {
             if a1.is_scalar() && a2.is_scalar() {
                 (lean_scalar_to_int(a1) <= lean_scalar_to_int(a2)) as u8
             } else {
-                (big(a1) <= big(a2)) as u8
+                big_le(a1, a2) as u8
             }
         }
 
@@ -261,7 +309,7 @@ pub mod externs {
             if a1.is_scalar() && a2.is_scalar() {
                 (lean_scalar_to_int(a1) < lean_scalar_to_int(a2)) as u8
             } else {
-                (big(a1) < big(a2)) as u8
+                big_lt(a1, a2) as u8
             }
         }
 
@@ -269,7 +317,7 @@ pub mod externs {
             if a.is_scalar() {
                 (lean_scalar_to_int(a) >= 0) as u8
             } else {
-                (mpz_value(a).sign() != Sign::Minus) as u8
+                big_nonneg(a) as u8
             }
         }
     }

@@ -17,8 +17,10 @@ pub(crate) fn big_low_u64(v: &BigInt) -> u64 {
     if v.sign() == Sign::Minus { low.wrapping_neg() } else { low }
 }
 
-/// The low bits of a borrowed big `Nat` or `Int` object.
-#[inline]
+/// The low bits of a borrowed big `Nat` or `Int` object. Never inlined, so that a conversion is
+/// the few instructions a small number needs.
+#[cold]
+#[inline(never)]
 unsafe fn big_low(a: Obj) -> u64 {
     unsafe { big_low_u64(mpz_value(a)) }
 }

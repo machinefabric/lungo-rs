@@ -3,11 +3,35 @@
 //! A `Nat` is a tagged scalar when it is at most [`LEAN_MAX_SMALL_NAT`] and a big-number (MPZ)
 //! object otherwise. Every function returns canonical values: results that fit the small range
 //! are always scalars.
+//!
+//! A primitive's own body holds only the case of small operands with a small result, a few
+//! instructions that a program's code takes in at every use. Everything else is a function of
+//! its own that is never inlined (`big_paths!`): with it in the body the compiler keeps the whole
+//! primitive as a call.
 
 use crate::object::*;
 use num_bigint::{BigInt, BigUint, Sign};
 use num_integer::Integer;
 use num_traits::{ToPrimitive, Zero};
+
+/// Defines what a primitive does outside the small range, as functions that stay calls.
+macro_rules! big_paths {
+    ($(
+        $(#[$meta:meta])*
+        fn $name:ident($($arg:ident : $ty:ty),*) -> $ret:ty $body:block
+    )*) => {
+        $(
+            $(#[$meta])*
+            #[cold]
+            #[inline(never)]
+            unsafe fn $name($($arg: $ty),*) -> $ret {
+                #[allow(unused_unsafe)]
+                unsafe { $body }
+            }
+        )*
+    };
+}
+pub(crate) use big_paths;
 
 /// Converts a non-negative big integer to a canonical `Nat`.
 pub fn nat_from_bigint(v: BigInt) -> Obj {
@@ -35,9 +59,16 @@ pub unsafe fn nat_to_biguint(o: Obj) -> BigUint {
     unsafe { nat_to_bigint(o).to_biguint().unwrap_or_else(|| lean_internal_panic("Nat object holds a negative value")) }
 }
 
+/// The big-number object of a machine word outside the small range of the type it is made for.
+#[cold]
+#[inline(never)]
+pub(crate) fn big_word(n: u64) -> Obj {
+    alloc_mpz(BigInt::from(n))
+}
+
 #[inline(always)]
 pub fn lean_usize_to_nat(n: usize) -> Obj {
-    if n <= LEAN_MAX_SMALL_NAT { lean_box(n) } else { alloc_mpz(BigInt::from(n)) }
+    if n <= LEAN_MAX_SMALL_NAT { lean_box(n) } else { big_word(n as u64) }
 }
 
 #[inline(always)]
@@ -47,7 +78,7 @@ pub fn lean_unsigned_to_nat(n: u32) -> Obj {
 
 #[inline(always)]
 pub fn lean_uint64_to_nat(n: u64) -> Obj {
-    if n <= LEAN_MAX_SMALL_NAT as u64 { lean_box(n as usize) } else { alloc_mpz(BigInt::from(n)) }
+    if n <= LEAN_MAX_SMALL_NAT as u64 { lean_box(n as usize) } else { big_word(n) }
 }
 
 /// Parses a decimal numeral (as produced for Lean `Nat` literals) into a canonical `Nat`.
@@ -59,7 +90,7 @@ pub fn lean_cstr_to_nat(s: &str) -> Obj {
 /// `n + 1` for a borrowed `Nat`.
 #[inline]
 pub unsafe fn lean_nat_succ(a: Obj) -> Obj {
-    if a.is_scalar() { lean_usize_to_nat(lean_unbox(a) + 1) } else { unsafe { nat_from_bigint(mpz_value(a) + 1u32) } }
+    if a.is_scalar() { lean_usize_to_nat(lean_unbox(a) + 1) } else { unsafe { big_succ(a) } }
 }
 
 #[inline]
@@ -80,6 +111,92 @@ fn big_log2(v: &BigInt) -> u64 {
     if v.sign() != Sign::Plus { 0 } else { v.bits() - 1 }
 }
 
+big_paths! {
+    fn big_succ(a: Obj) -> Obj {
+        nat_from_bigint(mpz_value(a) + 1u32)
+    }
+
+    fn big_add(a1: Obj, a2: Obj) -> Obj {
+        nat_from_bigint(big(a1) + big(a2))
+    }
+
+    fn big_sub(a1: Obj, a2: Obj) -> Obj {
+        let (b1, b2) = (big(a1), big(a2));
+        if b1 < b2 { lean_box(0) } else { nat_from_bigint(b1 - b2) }
+    }
+
+    /// Also the product of two small numbers that is not small.
+    fn big_mul(a1: Obj, a2: Obj) -> Obj {
+        nat_from_bigint(big(a1) * big(a2))
+    }
+
+    fn big_div(a1: Obj, a2: Obj) -> Obj {
+        let b2 = big(a2);
+        if b2.is_zero() { lean_box(0) } else { nat_from_bigint(big(a1) / b2) }
+    }
+
+    fn big_mod(a1: Obj, a2: Obj) -> Obj {
+        let b2 = big(a2);
+        if b2.is_zero() {
+            lean_inc(a1);
+            a1
+        } else {
+            nat_from_bigint(big(a1) % b2)
+        }
+    }
+
+    fn big_eq(a1: Obj, a2: Obj) -> bool {
+        // Canonical representation: a scalar never equals a big number.
+        !a1.is_scalar() && !a2.is_scalar() && mpz_value(a1) == mpz_value(a2)
+    }
+
+    fn big_le(a1: Obj, a2: Obj) -> bool {
+        big(a1) <= big(a2)
+    }
+
+    fn big_lt(a1: Obj, a2: Obj) -> bool {
+        big(a1) < big(a2)
+    }
+
+    fn big_land(a1: Obj, a2: Obj) -> Obj {
+        nat_from_bigint(big(a1) & big(a2))
+    }
+
+    fn big_lor(a1: Obj, a2: Obj) -> Obj {
+        nat_from_bigint(big(a1) | big(a2))
+    }
+
+    fn big_lxor(a1: Obj, a2: Obj) -> Obj {
+        nat_from_bigint(big(a1) ^ big(a2))
+    }
+
+    /// Also of small numbers other than zero.
+    fn big_shiftl(a1: Obj, a2: Obj) -> Obj {
+        let k = small_exponent(a2, "Nat.shiftl");
+        nat_from_bigint(big(a1) << k)
+    }
+
+    fn big_shiftr(a1: Obj, a2: Obj) -> Obj {
+        if !a2.is_scalar() {
+            // Such a large shift clears every bit.
+            return lean_box(0);
+        }
+        let a = big(a1);
+        let s = lean_unbox(a2);
+        if s > u32::MAX as usize {
+            if big_log2(&a) >= s as u64 {
+                lean_internal_panic("Nat.shiftr exponent is too big");
+            }
+            return lean_box(0);
+        }
+        nat_from_bigint(a >> s)
+    }
+
+    fn big_gcd(a1: Obj, a2: Obj) -> Obj {
+        nat_from_bigint(big(a1).gcd(&big(a2)))
+    }
+}
+
 pub mod externs {
     use super::*;
 
@@ -88,7 +205,7 @@ pub mod externs {
             if a1.is_scalar() && a2.is_scalar() {
                 lean_usize_to_nat(lean_unbox(a1) + lean_unbox(a2))
             } else {
-                nat_from_bigint(big(a1) + big(a2))
+                big_add(a1, a2)
             }
         }
 
@@ -97,8 +214,7 @@ pub mod externs {
                 let (n1, n2) = (lean_unbox(a1), lean_unbox(a2));
                 lean_box(n1.saturating_sub(n2))
             } else {
-                let (b1, b2) = (big(a1), big(a2));
-                if b1 < b2 { lean_box(0) } else { nat_from_bigint(b1 - b2) }
+                big_sub(a1, a2)
             }
         }
 
@@ -111,10 +227,10 @@ pub mod externs {
                 let n2 = lean_unbox(a2);
                 match n1.checked_mul(n2) {
                     Some(r) if r <= LEAN_MAX_SMALL_NAT => lean_box(r),
-                    _ => nat_from_bigint(BigInt::from(n1) * BigInt::from(n2)),
+                    _ => big_mul(a1, a2),
                 }
             } else {
-                nat_from_bigint(big(a1) * big(a2))
+                big_mul(a1, a2)
             }
         }
 
@@ -123,8 +239,7 @@ pub mod externs {
                 let n2 = lean_unbox(a2);
                 lean_box(lean_unbox(a1).checked_div(n2).unwrap_or(0))
             } else {
-                let b2 = big(a2);
-                if b2.is_zero() { lean_box(0) } else { nat_from_bigint(big(a1) / b2) }
+                big_div(a1, a2)
             }
         }
 
@@ -138,24 +253,15 @@ pub mod externs {
                 let (n1, n2) = (lean_unbox(a1), lean_unbox(a2));
                 if n2 == 0 { lean_box(n1) } else { lean_box(n1 % n2) }
             } else {
-                let b2 = big(a2);
-                if b2.is_zero() {
-                    lean_inc(a1);
-                    a1
-                } else {
-                    nat_from_bigint(big(a1) % b2)
-                }
+                big_mod(a1, a2)
             }
         }
 
         fn lean_nat_dec_eq(a1: b_obj, a2: b_obj) -> u8 {
             if a1.is_scalar() && a2.is_scalar() {
                 (a1 == a2) as u8
-            } else if a1.is_scalar() || a2.is_scalar() {
-                // Canonical representation: a scalar never equals a big number.
-                0
             } else {
-                (mpz_value(a1) == mpz_value(a2)) as u8
+                big_eq(a1, a2) as u8
             }
         }
 
@@ -163,7 +269,7 @@ pub mod externs {
             if a1.is_scalar() && a2.is_scalar() {
                 (lean_unbox(a1) <= lean_unbox(a2)) as u8
             } else {
-                (big(a1) <= big(a2)) as u8
+                big_le(a1, a2) as u8
             }
         }
 
@@ -171,7 +277,7 @@ pub mod externs {
             if a1.is_scalar() && a2.is_scalar() {
                 (lean_unbox(a1) < lean_unbox(a2)) as u8
             } else {
-                (big(a1) < big(a2)) as u8
+                big_lt(a1, a2) as u8
             }
         }
 
@@ -179,7 +285,7 @@ pub mod externs {
             if a1.is_scalar() && a2.is_scalar() {
                 lean_box(lean_unbox(a1) & lean_unbox(a2))
             } else {
-                nat_from_bigint(big(a1) & big(a2))
+                big_land(a1, a2)
             }
         }
 
@@ -187,7 +293,7 @@ pub mod externs {
             if a1.is_scalar() && a2.is_scalar() {
                 lean_box(lean_unbox(a1) | lean_unbox(a2))
             } else {
-                nat_from_bigint(big(a1) | big(a2))
+                big_lor(a1, a2)
             }
         }
 
@@ -195,36 +301,25 @@ pub mod externs {
             if a1.is_scalar() && a2.is_scalar() {
                 lean_box(lean_unbox(a1) ^ lean_unbox(a2))
             } else {
-                nat_from_bigint(big(a1) ^ big(a2))
+                big_lxor(a1, a2)
             }
         }
 
         fn lean_nat_shiftl(a1: b_obj, a2: b_obj) -> obj {
             if a1.is_scalar() && lean_unbox(a1) == 0 {
-                return lean_box(0);
+                lean_box(0)
+            } else {
+                big_shiftl(a1, a2)
             }
-            let k = small_exponent(a2, "Nat.shiftl");
-            nat_from_bigint(big(a1) << k)
         }
 
         fn lean_nat_shiftr(a1: b_obj, a2: b_obj) -> obj {
             if a1.is_scalar() && a2.is_scalar() {
                 let (s1, s2) = (lean_unbox(a1), lean_unbox(a2));
-                return lean_box(if s2 < usize::BITS as usize { s1 >> s2 } else { 0 });
+                lean_box(if s2 < usize::BITS as usize { s1 >> s2 } else { 0 })
+            } else {
+                big_shiftr(a1, a2)
             }
-            if !a2.is_scalar() {
-                // Such a large shift clears every bit.
-                return lean_box(0);
-            }
-            let a = big(a1);
-            let s = lean_unbox(a2);
-            if s > u32::MAX as usize {
-                if big_log2(&a) >= s as u64 {
-                    lean_internal_panic("Nat.shiftr exponent is too big");
-                }
-                return lean_box(0);
-            }
-            nat_from_bigint(a >> s)
         }
 
         fn lean_nat_pow(a1: b_obj, a2: b_obj) -> obj since(4, 35, 0) {
@@ -257,7 +352,7 @@ pub mod externs {
             if a1.is_scalar() && a2.is_scalar() {
                 lean_box(lean_unbox(a1).gcd(&lean_unbox(a2)))
             } else {
-                nat_from_bigint(big(a1).gcd(&big(a2)))
+                big_gcd(a1, a2)
             }
         }
 

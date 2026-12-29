@@ -1,6 +1,6 @@
 name = "conformance"
 version = "0.1.0"
-defaultTargets = ["numbers", "strings", "data", "higher_order", "collections", "floats", "effects", "concurrency", "panics", "initialization", "syntax", "unsafe", "process", "child", "releases"]
+defaultTargets = ["numbers", "small_range", "strings", "data", "higher_order", "collections", "floats", "effects", "concurrency", "panics", "initialization", "syntax", "unsafe", "process", "child", "releases"]
 
 [[lean_lib]]
 name = "Conformance"
@@ -8,6 +8,10 @@ name = "Conformance"
 [[lean_exe]]
 name = "numbers"
 root = "Conformance.Numbers"
+
+[[lean_exe]]
+name = "small_range"
+root = "Conformance.SmallRange"
 
 [[lean_exe]]
 name = "strings"
