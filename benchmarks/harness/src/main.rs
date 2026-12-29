@@ -269,6 +269,9 @@ fn run(command: &[PathBuf], size: u64, cpu: usize) -> Run {
             let (mut mhz, mut samples, mut celsius) = (0.0, 0u32, 0.0f64);
             while !done.load(Ordering::Relaxed) {
                 std::thread::park_timeout(Duration::from_millis(200));
+                if done.load(Ordering::Relaxed) && samples > 0 {
+                    break;
+                }
                 mhz += frequency(cpu);
                 samples += 1;
                 celsius = celsius.max(temperature());
@@ -333,8 +336,58 @@ fn temperature() -> f64 {
     hottest
 }
 
-/// The share of one processor above which another process spoils a round.
+/// The share of one processor above which another process at work keeps a round from being quiet.
 const DISTURBANCE: f64 = 0.05;
+
+/// The share of the measured core's time, on either of its threads, above which something else
+/// is said to have run there: below it are the timer and what the kernel does for any process.
+const CORE_DISTURBANCE: f64 = 0.01;
+
+/// The clock has fallen where a round's is below this part of the highest round's so far, or a
+/// run's is below it of its round's median.
+const CLOCK_KEPT: f64 = 0.95;
+
+/// The threads of the core `cpu` belongs to, itself first.
+fn core(cpu: usize) -> Vec<usize> {
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+    let list = read(Path::new(&path));
+    let mut threads = vec![cpu];
+    for part in list.trim().split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let number = |s: &str| s.parse::<usize>().expect("the kernel lists processors by number");
+        threads.extend((number(first)..=number(last)).filter(|t| *t != cpu));
+    }
+    threads
+}
+
+/// The seconds a processor has been at work so far, whatever for.
+fn busy_seconds(cpu: usize) -> f64 {
+    let stat = read(Path::new("/proc/stat"));
+    let line = stat.lines().find_map(|l| l.strip_prefix(&format!("cpu{cpu} "))).expect("the processor is there");
+    // user, nice, system, then idle and iowait left out, irq, softirq, steal.
+    let ticks: Vec<u64> = line.split_whitespace().map(|n| n.parse().expect("a number of ticks")).collect();
+    // SAFETY: sysconf reads a constant of the system.
+    let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    (ticks[0] + ticks[1] + ticks[2] + ticks[5] + ticks[6] + ticks[7]) as f64 / per_second
+}
+
+/// Keeps this process itself off the measured core.
+fn leave(threads: &[usize]) {
+    // SAFETY: plain system calls on a set of this frame.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        let size = size_of::<libc::cpu_set_t>();
+        if libc::sched_getaffinity(0, size, &mut set) != 0 {
+            fail(&format!("cannot read this process's processors: {}", std::io::Error::last_os_error()));
+        }
+        for thread in threads {
+            libc::CPU_CLR(*thread, &mut set);
+        }
+        if libc::sched_setaffinity(0, size, &set) != 0 {
+            fail(&format!("cannot leave processors {threads:?}: {}", std::io::Error::last_os_error()));
+        }
+    }
+}
 
 /// What every process on the machine has used of a processor so far, by process id and start
 /// time; this process left out.
@@ -461,6 +514,9 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
     let mut calls = std::fs::File::create(options.out.join("boundary.jsonl")).expect("a writable results directory");
     let mut boundary: Vec<(String, Vec<f64>, Vec<f64>)> = Vec::new();
     let mut rounds = std::fs::File::create(options.out.join("rounds.jsonl")).expect("a writable results directory");
+    let threads = core(options.cpu);
+    leave(&threads);
+    let mut highest_clock = 0.0f64;
     let begun = Instant::now();
     let (mut round, mut attempt, mut longest) = (0, 0, 0.0f64);
     while round < options.rounds {
@@ -469,6 +525,8 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
             break;
         }
         attempt += 1;
+        let core_before: Vec<f64> = threads.iter().map(|t| busy_seconds(*t)).collect();
+        let (mut own_seconds, mut clocks) = (0.0, Vec::new());
         let before = usage();
         let state = json!({
             "loadavg": sys("/proc/loadavg"), "mhz": frequency(options.cpu), "celsius": temperature(),
@@ -485,6 +543,11 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
                 if *expected.entry(&program.name).or_insert_with(|| run.output.clone()) != run.output {
                     fail(&format!("{} on {} printed something else than the runs before it", program.name, side.name));
                 }
+                own_seconds += run.cpu_seconds;
+                // The clock of a shorter run is one reading, perhaps of an idle processor.
+                if run.seconds >= 0.5 {
+                    clocks.push(run.mhz);
+                }
                 let load = sys("/proc/loadavg").unwrap_or_default();
                 let mut line = json!({
                     "round": round, "attempt": attempt, "program": program.name, "size": program.size, "side": side.name,
@@ -498,12 +561,32 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
             }
         }
         if options.only.is_none() {
-            let output = run(&[built.boundary.clone()], 1, options.cpu).output;
-            kept_calls = String::from_utf8(output).expect("JSON is UTF-8");
+            let run = run(&[built.boundary.clone()], 1, options.cpu);
+            own_seconds += run.cpu_seconds;
+            kept_calls = String::from_utf8(run.output).expect("JSON is UTF-8");
         }
         let others = others_since(&before);
-        let kept = others.first().is_none_or(|busiest| busiest.2 <= DISTURBANCE);
         let took = before.at.elapsed().as_secs_f64();
+        let on_core: Vec<f64> = threads
+            .iter()
+            .zip(&core_before)
+            .enumerate()
+            .map(|(i, (t, b))| (busy_seconds(*t) - b - if i == 0 { own_seconds } else { 0.0 }) / took)
+            .collect();
+        let core_alone = on_core.iter().all(|share| *share <= CORE_DISTURBANCE);
+        let lowest = clocks.iter().copied().fold(f64::INFINITY, f64::min);
+        let clock = if clocks.is_empty() { f64::NAN } else { median(&mut clocks) };
+        // Without a run long enough to tell, no clock is said to have fallen.
+        let clock_fell = lowest < clock * CLOCK_KEPT || clock < highest_clock * CLOCK_KEPT;
+        highest_clock = highest_clock.max(clock);
+        let quiet = others.first().is_none_or(|busiest| busiest.2 <= DISTURBANCE);
+        let kept = core_alone && !clock_fell;
+        let rule = match (kept, quiet) {
+            (true, true) => "quiet: no other process used over 5 % of a processor",
+            (true, false) => "core: others were at work, none on the measured core, and the clock held",
+            (false, _) if clock_fell => "discarded: the clock fell",
+            (false, _) => "discarded: something else ran on the measured core",
+        };
         longest = longest.max(took);
         let busiest: Vec<Value> = others
             .iter()
@@ -514,21 +597,21 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
             rounds,
             "{}",
             json!({
-                "round": round, "attempt": attempt, "kept": kept, "seconds": took, "before": state,
+                "round": round, "attempt": attempt, "kept": kept, "rule": rule, "seconds": took,
+                "core": threads, "others_on_core": on_core, "clock_mhz": clock, "lowest_clock_mhz": lowest, "before": state,
                 "others": busiest, "others_together": others.iter().map(|o| o.2).sum::<f64>(),
             })
         )
         .expect("a writable results file");
         for mut line in lines {
             line["kept"] = kept.into();
+            line["rule"] = rule.into();
             writeln!(raw, "{line}").expect("a writable results file");
         }
         if !kept {
-            let (name, pid, share) = &others[0];
             eprintln!(
-                "round {} is repeated: {name} ({pid}) used {:.0} % of a processor beside it",
-                round + 1,
-                share * 100.0
+                "round {} is repeated: {rule} (others on processors {threads:?}: {on_core:.4?}; clock {clock:.0}, lowest {lowest:.0} MHz)",
+                round + 1
             );
             continue;
         }
@@ -547,11 +630,11 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
                 boundary[i].2.push(number("native_ns"));
             }
         }
-        eprintln!("round {} of {} done", round + 1, options.rounds);
+        eprintln!("round {} of {} kept, {rule}", round + 1, options.rounds);
         round += 1;
     }
     if round == 0 {
-        fail("no round was kept: every one had another process at work beside it");
+        fail("no round was kept: rounds.jsonl says why");
     }
     let mut tables = tables(programs, &results);
     if !boundary.is_empty() {

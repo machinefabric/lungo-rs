@@ -19,9 +19,10 @@ It builds every side, checks that every side prints what native Lean prints, and
 the exchanged allocators (5).
 
 For numbers worth quoting, let nothing else run on the machine, keep it on mains power, and give
-`--cpu` a core whose sibling thread is idle too. A round during which another process used more
-than 5 % of a processor is not counted and is repeated; `--minutes N` ends the measuring before
-a round that would not fit.
+`--cpu` a core whose sibling thread is idle too. A round is discarded and repeated when anything
+else used more than 1 % of either thread of that core, or its clock fell by more than 5 %. A
+round kept while another process used more than 5 % of a processor elsewhere is marked so.
+`--minutes N` ends the measuring before a round that would not fit.
 
 ## Read the results
 
@@ -29,7 +30,7 @@ a round that would not fit.
 |---|---|
 | `tables.md` | the tables: median, least and most seconds, times native, peak memory |
 | `runs.jsonl` | every run: time, processor time, peak memory, clock, temperature, load, output |
-| `rounds.jsonl` | every round: the load, clock and temperature before it, the other processes at work during it, and whether it was kept |
+| `rounds.jsonl` | every round: the load, clock and temperature before it, the other processes at work during it, and the rule by which it was kept or discarded |
 | `boundary.jsonl` | every measurement of a call, in nanoseconds |
 | `environment.json` | the machine, the versions and the build settings |
 | `Cargo.lock` | the version of every crate built |
