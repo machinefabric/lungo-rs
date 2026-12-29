@@ -413,6 +413,34 @@ method NatSmall(n: nat)
   print acc, "\n";
 }
 
+// The same on the machine's integers. That no number on the way outgrows them is not proved, since
+// nobody knows how far the numbers go; it is checked at every step that could.
+method NatSmallBounded(n: nat)
+  requires n < 0x1000_0000_0000_0000
+  decreases *
+{
+  var acc: long := 0;
+  var i: long := n as long;
+  while i > 0
+    decreases *
+  {
+    var k := i;
+    while k > 1
+      decreases *
+    {
+      if k % 2 == 0 { k := k / 2; }
+      else {
+        expect k < 0x2000_0000_0000_0000, "the number is too large";
+        k := 3 * k + 1;
+      }
+      expect acc < 0x7000_0000_0000_0000, "the count is too large";
+      acc := acc + 1;
+    }
+    i := i - 1;
+  }
+  print acc, "\n";
+}
+
 method DigitSum(n: nat) returns (acc: nat) {
   acc := 0;
   var m := n;
@@ -1018,6 +1046,7 @@ method Main(args: seq<string>)
     case "qsort" => Qsort(n);
     case "array_shared" => ArrayShared(n);
     case "nat_small" => NatSmall(n);
+    case "nat_small_bounded" => NatSmallBounded(n);
     case "nat_big" => NatBig(n);
     case "uint64_loop" => Uint64Loop(n);
     case "strings" => Strings(n);

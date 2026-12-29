@@ -5,6 +5,11 @@ edition = "2024"
 publish = false
 description = "The benchmark programs in Rust: as Aeneas can translate it, and as one writes it otherwise"
 
+[features]
+# mimalloc, which Lean ships with, in place of the system's allocator.
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
+mimalloc = { version = "=0.1.52", default-features = false, optional = true }
 num-bigint = "0.4"
 serde_json = { version = "1.0", features = ["preserve_order"] }

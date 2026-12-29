@@ -4,7 +4,7 @@ The benchmark programs again, written for other ways to a program one can prove 
 Rust as one writes it otherwise. `--set routes` measures them beside native Lean and lungo:
 
 ```sh
-cargo run --release -p bench-harness -- all --set routes --rounds 7 --cpu 2 --out results
+cargo run --release -p bench-harness -- all --set routes --rounds 7 --extra-rounds 7 --cpu 2 --out results
 ```
 
 It also needs `ocamlopt` with zarith, `dafny` and `dotnet` on the `PATH`.
@@ -15,6 +15,11 @@ It also needs `ocamlopt` with zarith, `dafny` and `dotnet` on the `PATH`.
 | `rust-idiomatic` | `rust/src/idiomatic`: the standard library's sort, maps and strings, num-bigint and serde_json, for the programs one would write differently |
 | `ocaml` | `ocaml/bench.ml`: what Rocq extracts to. Written by hand in that shape, not extracted |
 | `dafny` | `dafny/Bench.dfy`: verified by Dafny and compiled to C# |
+
+`rust-aeneas-mimalloc` and `rust-idiomatic-mimalloc` are the same Rust with mimalloc as its
+allocator, for the programs that allocate much: Lean brings mimalloc, and Rust uses the system's
+unless told otherwise. `dafny-bounded` is `nat_small` on a bounded `newtype`, which Dafny compiles
+to a machine integer; its `nat` is a big integer. They run in the rounds `--extra-rounds` counts.
 
 The speed of the first is that of the Rust itself; Aeneas adds nothing to the program. The same
 holds for the other verifiers of Rust that leave the program as it is.

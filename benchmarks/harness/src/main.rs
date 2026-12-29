@@ -107,16 +107,35 @@ const ROUTES: &[Side] = &[
         main: true,
         allocator: false,
     },
+    Side {
+        name: "rust-aeneas-mimalloc",
+        command: |b, p| vec![b.get("rust-mimalloc"), "aeneas".into(), p.into()],
+        main: false,
+        allocator: true,
+    },
+    Side {
+        name: "rust-idiomatic-mimalloc",
+        command: |b, p| vec![b.get("rust-mimalloc"), "idiomatic".into(), p.into()],
+        main: false,
+        allocator: true,
+    },
+    Side {
+        name: "dafny-bounded",
+        command: |b, p| vec!["dotnet".into(), b.get("dafny"), format!("{p}_bounded").into()],
+        main: false,
+        allocator: false,
+    },
 ];
 
 /// Whether a side has a program: `routes/README.md` says why one does not.
 fn has(side: &str, program: &str) -> bool {
     match side {
-        "rust-aeneas" => program != "nat_big",
-        "rust-idiomatic" => {
+        "rust-aeneas" | "rust-aeneas-mimalloc" => program != "nat_big",
+        "rust-idiomatic" | "rust-idiomatic-mimalloc" => {
             ["rbmap", "qsort", "array_shared", "nat_big", "strings", "bytearray", "json"].contains(&program)
         }
         "dafny" => program != "nbody",
+        "dafny-bounded" => program == "nat_small",
         _ => true,
     }
 }
@@ -244,6 +263,8 @@ fn build(programs: &[Program], routes: bool) -> Built {
     ]);
     if routes {
         built.insert("rust", cargo_build(&root.join("Cargo.toml"), "bench-rust", &[]));
+        let mimalloc = cargo_build(&root.join("Cargo.toml"), "bench-rust", &["--features", "mimalloc"]);
+        built.insert("rust-mimalloc", mimalloc);
         let out = root.join("target/routes");
         std::fs::create_dir_all(&out).expect("a writable build directory");
         // The compiler writes beside its source.
@@ -796,20 +817,35 @@ fn median(values: &mut [f64]) -> f64 {
 
 fn tables(programs: &[Program], results: &BTreeMap<(String, &str), Vec<(f64, i64)>>) -> String {
     let mut text = String::new();
-    let groups: [(&str, &[&str]); 4] = [
-        ("Native Lean and lungo", &["native", "lungo-rust", "lungo-c"]),
-        ("lungo and other routes", &["native", "lungo-rust", "rust-aeneas", "rust-idiomatic", "ocaml", "dafny"]),
-        ("The released lungo", &["native", "released-rust", "released-c"]),
+    // A title, the sides, and the programs it has a row for.
+    type Group = (&'static str, &'static [&'static str], fn(&Program) -> bool);
+    let groups: [Group; 6] = [
+        ("Native Lean and lungo", &["native", "lungo-rust", "lungo-c"], |_| true),
+        (
+            "lungo and other routes",
+            &["native", "lungo-rust", "rust-aeneas", "rust-idiomatic", "ocaml", "dafny"],
+            |_| true,
+        ),
+        (
+            "Rust on Lean's allocator",
+            &["native", "rust-aeneas", "rust-aeneas-mimalloc", "rust-idiomatic", "rust-idiomatic-mimalloc"],
+            |p| p.allocator,
+        ),
+        ("Dafny's numbers, without a bound and with one", &["native", "dafny", "dafny-bounded"], |p| {
+            has("dafny-bounded", &p.name)
+        }),
+        ("The released lungo", &["native", "released-rust", "released-c"], |_| true),
         (
             "The allocators exchanged",
             &["native", "native-malloc", "lungo-rust", "lungo-rust-mimalloc", "lungo-c", "lungo-c-mimalloc"],
+            |p| p.allocator,
         ),
     ];
-    for (title, sides) in groups {
+    for (title, sides, row) in groups {
         // Every side of a group is measured, or none, but for the programs a route does not have.
         let measured = |p: &Program| {
             let mut had = sides.iter().filter(|s| has(s, &p.name));
-            had.all(|s| results.contains_key(&(p.name.clone(), *s)))
+            row(p) && had.all(|s| results.contains_key(&(p.name.clone(), *s)))
         };
         if !programs.iter().any(measured) {
             continue;
@@ -824,7 +860,7 @@ fn tables(programs: &[Program], results: &BTreeMap<(String, &str), Vec<(f64, i64
             write!(text, "| {} |", program.name).unwrap();
             for side in sides {
                 let Some(runs) = results.get(&(program.name.clone(), *side)) else {
-                    let why = if *side == "rust-idiomatic" { "as rust-aeneas" } else { "none" };
+                    let why = if side.starts_with("rust-idiomatic") { "as rust-aeneas" } else { "none" };
                     write!(text, " {why} |").unwrap();
                     continue;
                 };
@@ -914,7 +950,7 @@ fn environment(options: &Options) -> Value {
             "lungo-rust": "cargo build --release, opt-level 3, Cargo's other defaults (16 codegen units, thin-local LTO), the system's allocator",
             "lungo-c": "the generated C with clang -O3 -DNDEBUG, linked with the runtime built as lungo-rust's",
             "released-rust, released-c": "the same with lungo =1.132.0 from crates.io",
-            "rust-aeneas, rust-idiomatic": "cargo build --release, as lungo-rust",
+            "rust-aeneas, rust-idiomatic": "cargo build --release, as lungo-rust; with -mimalloc, the mimalloc crate as the global allocator",
             "ocaml": "ocamlopt without flambda, its defaults",
             "dafny": "dafny build --target cs, run by dotnet with its defaults: starting and compiling at run time are in the times",
             "native-malloc": "the C of native with leanc -O3 -DNDEBUG, linked with native/system-allocator.c in place of mimalloc",

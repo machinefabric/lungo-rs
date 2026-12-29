@@ -1,5 +1,9 @@
 //! Runs one benchmark program: `bench-rust aeneas|idiomatic PROGRAM SIZE`.
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod aeneas {
     pub mod array_shared;
     pub mod binarytrees;
