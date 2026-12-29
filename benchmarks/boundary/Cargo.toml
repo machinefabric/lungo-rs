@@ -1,0 +1,13 @@
+[package]
+name = "bench-boundary"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The cost of a call from Rust into Lean and from Lean into Rust, on lungo's runtime and on Lean's own"
+
+[dependencies]
+lungo = { path = "../../crates/lungo" }
+serde_json = "1.0"
+
+[build-dependencies]
+lungo-build = { path = "../../crates/lungo-build" }

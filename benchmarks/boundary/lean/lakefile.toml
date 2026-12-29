@@ -1,0 +1,10 @@
+name = "boundary"
+version = "0.1.0"
+defaultTargets = ["Boundary"]
+
+[[require]]
+name = "lungo"
+path = "../../../lean"
+
+[[lean_lib]]
+name = "Boundary"

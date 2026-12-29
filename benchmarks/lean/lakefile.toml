@@ -1,0 +1,73 @@
+name = "bench"
+version = "0.1.0"
+defaultTargets = ["empty", "binarytrees", "rbmap", "rbmap_shared", "deriv", "const_fold", "qsort", "array_shared", "nat_small", "nat_big", "uint64_loop", "nbody", "strings", "bytearray", "closures", "json"]
+
+# Lean's own release settings: leanc -O3 -DNDEBUG.
+buildType = "release"
+
+[[lean_lib]]
+name = "Bench"
+
+[[lean_exe]]
+name = "binarytrees"
+root = "Bench.Binarytrees"
+
+[[lean_exe]]
+name = "rbmap"
+root = "Bench.Rbmap"
+
+[[lean_exe]]
+name = "rbmap_shared"
+root = "Bench.RbmapShared"
+
+[[lean_exe]]
+name = "deriv"
+root = "Bench.Deriv"
+
+[[lean_exe]]
+name = "const_fold"
+root = "Bench.ConstFold"
+
+[[lean_exe]]
+name = "qsort"
+root = "Bench.Qsort"
+
+[[lean_exe]]
+name = "array_shared"
+root = "Bench.ArrayShared"
+
+[[lean_exe]]
+name = "nat_small"
+root = "Bench.NatSmall"
+
+[[lean_exe]]
+name = "nat_big"
+root = "Bench.NatBig"
+
+[[lean_exe]]
+name = "uint64_loop"
+root = "Bench.Uint64Loop"
+
+[[lean_exe]]
+name = "nbody"
+root = "Bench.Nbody"
+
+[[lean_exe]]
+name = "strings"
+root = "Bench.Strings"
+
+[[lean_exe]]
+name = "bytearray"
+root = "Bench.Bytearray"
+
+[[lean_exe]]
+name = "closures"
+root = "Bench.Closures"
+
+[[lean_exe]]
+name = "json"
+root = "Bench.Json"
+
+[[lean_exe]]
+name = "empty"
+root = "Bench.Empty"

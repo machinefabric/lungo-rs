@@ -1,0 +1,20 @@
+[package]
+name = "bench-programs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The Lean benchmark programs, compiled by lungo's Rust and C backends"
+
+[features]
+# mimalloc in place of the system's allocator, for the table that tells the allocator from the runtime.
+mimalloc = ["dep:mimalloc"]
+
+[dependencies]
+lungo = { path = "../../crates/lungo" }
+lungo-runtime = { path = "../../crates/lungo-runtime", features = ["capi"] }
+mimalloc = { version = "=0.1.52", default-features = false, optional = true }
+
+[build-dependencies]
+cc = "1.2"
+lungo-build = { path = "../../crates/lungo-build" }
+toml = "0.8"

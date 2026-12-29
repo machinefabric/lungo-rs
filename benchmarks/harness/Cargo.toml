@@ -1,0 +1,11 @@
+[package]
+name = "bench-harness"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Builds, checks and measures the benchmark programs"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1.0"
+toml = "0.8"
