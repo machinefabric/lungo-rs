@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-const USAGE: &str = "usage: bench-harness all|build|check|measure [--out DIR] [--rounds N] [--extra-rounds N] [--cpu N] [--minutes N] [--only PROGRAM,...]";
+const USAGE: &str = "usage: bench-harness all|build|check|measure [--out DIR] [--rounds N] [--extra-rounds N] [--cpu N] [--minutes N] [--core-percent N] [--only PROGRAM,...]";
 
 struct Options {
     out: PathBuf,
@@ -20,6 +20,7 @@ struct Options {
     cpu: usize,
     /// How long the measuring may take: a round that would not fit is not begun.
     minutes: f64,
+    core_percent: f64,
     only: Option<Vec<String>>,
 }
 
@@ -97,6 +98,7 @@ fn main() {
         extra_rounds: 5,
         cpu: 2,
         minutes: f64::INFINITY,
+        core_percent: CORE_PERCENT,
         only: None,
     };
     while let Some(flag) = args.next() {
@@ -110,6 +112,10 @@ fn main() {
             "--minutes" => {
                 options.minutes =
                     value.parse().unwrap_or_else(|_| fail(&format!("--minutes: {value:?} is not a number")))
+            }
+            "--core-percent" => {
+                options.core_percent =
+                    value.parse().unwrap_or_else(|_| fail(&format!("--core-percent: {value:?} is not a number")))
             }
             "--only" => options.only = Some(value.split(',').map(str::to_owned).collect()),
             _ => fail(&format!("unknown option {flag}\n{USAGE}")),
@@ -242,6 +248,7 @@ fn cargo_build(manifest: &Path, package: &str, features: &[&str]) -> PathBuf {
 struct Run {
     seconds: f64,
     cpu_seconds: f64,
+    user_seconds: f64,
     peak_kib: i64,
     mhz: f64,
     celsius: f64,
@@ -299,6 +306,7 @@ fn run(command: &[PathBuf], size: u64, cpu: usize) -> Run {
         Run {
             seconds,
             cpu_seconds: time(usage.ru_utime) + time(usage.ru_stime),
+            user_seconds: time(usage.ru_utime),
             peak_kib: usage.ru_maxrss,
             mhz,
             celsius,
@@ -340,8 +348,9 @@ fn temperature() -> f64 {
 const DISTURBANCE: f64 = 0.05;
 
 /// The share of the measured core's time, on either of its threads, above which something else
-/// is said to have run there: below it are the timer and what the kernel does for any process.
-const CORE_DISTURBANCE: f64 = 0.01;
+/// is said to have run there, unless `--core-percent` says another: below it are the timer and
+/// what the kernel does for any process.
+const CORE_PERCENT: f64 = 1.0;
 
 /// The clock has fallen where a round's is below this part of the highest round's so far, or a
 /// run's is below it of its round's median.
@@ -360,15 +369,15 @@ fn core(cpu: usize) -> Vec<usize> {
     threads
 }
 
-/// The seconds a processor has been at work so far, whatever for.
-fn busy_seconds(cpu: usize) -> f64 {
+/// The seconds a processor has been at work so far: for programs, and in the kernel.
+fn busy_seconds(cpu: usize) -> [f64; 2] {
     let stat = read(Path::new("/proc/stat"));
     let line = stat.lines().find_map(|l| l.strip_prefix(&format!("cpu{cpu} "))).expect("the processor is there");
     // user, nice, system, then idle and iowait left out, irq, softirq, steal.
     let ticks: Vec<u64> = line.split_whitespace().map(|n| n.parse().expect("a number of ticks")).collect();
     // SAFETY: sysconf reads a constant of the system.
     let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-    (ticks[0] + ticks[1] + ticks[2] + ticks[5] + ticks[6] + ticks[7]) as f64 / per_second
+    [ticks[0] + ticks[1], ticks[2] + ticks[5] + ticks[6] + ticks[7]].map(|t| t as f64 / per_second)
 }
 
 /// Keeps this process itself off the measured core.
@@ -525,8 +534,8 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
             break;
         }
         attempt += 1;
-        let core_before: Vec<f64> = threads.iter().map(|t| busy_seconds(*t)).collect();
-        let (mut own_seconds, mut clocks) = (0.0, Vec::new());
+        let core_before: Vec<[f64; 2]> = threads.iter().map(|t| busy_seconds(*t)).collect();
+        let (mut own_seconds, mut clocks) = ([0.0; 2], Vec::new());
         let before = usage();
         let state = json!({
             "loadavg": sys("/proc/loadavg"), "mhz": frequency(options.cpu), "celsius": temperature(),
@@ -543,7 +552,8 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
                 if *expected.entry(&program.name).or_insert_with(|| run.output.clone()) != run.output {
                     fail(&format!("{} on {} printed something else than the runs before it", program.name, side.name));
                 }
-                own_seconds += run.cpu_seconds;
+                own_seconds[0] += run.user_seconds;
+                own_seconds[1] += run.cpu_seconds - run.user_seconds;
                 // The clock of a shorter run is one reading, perhaps of an idle processor.
                 if run.seconds >= 0.5 {
                     clocks.push(run.mhz);
@@ -562,18 +572,24 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
         }
         if options.only.is_none() {
             let run = run(&[built.boundary.clone()], 1, options.cpu);
-            own_seconds += run.cpu_seconds;
+            own_seconds[0] += run.user_seconds;
+            own_seconds[1] += run.cpu_seconds - run.user_seconds;
             kept_calls = String::from_utf8(run.output).expect("JSON is UTF-8");
         }
         let others = others_since(&before);
         let took = before.at.elapsed().as_secs_f64();
-        let on_core: Vec<f64> = threads
+        // Of each thread of the core, what programs took and what the kernel took, this round's own
+        // runs left out.
+        let on_core: Vec<[f64; 2]> = threads
             .iter()
             .zip(&core_before)
             .enumerate()
-            .map(|(i, (t, b))| (busy_seconds(*t) - b - if i == 0 { own_seconds } else { 0.0 }) / took)
+            .map(|(i, (thread, before))| {
+                let now = busy_seconds(*thread);
+                std::array::from_fn(|k| (now[k] - before[k] - if i == 0 { own_seconds[k] } else { 0.0 }) / took)
+            })
             .collect();
-        let core_alone = on_core.iter().all(|share| *share <= CORE_DISTURBANCE);
+        let core_alone = on_core.iter().all(|share| share[0] + share[1] <= options.core_percent / 100.0);
         let lowest = clocks.iter().copied().fold(f64::INFINITY, f64::min);
         let clock = if clocks.is_empty() { f64::NAN } else { median(&mut clocks) };
         // Without a run long enough to tell, no clock is said to have fallen.
@@ -598,7 +614,7 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
             "{}",
             json!({
                 "round": round, "attempt": attempt, "kept": kept, "rule": rule, "seconds": took,
-                "core": threads, "others_on_core": on_core, "clock_mhz": clock, "lowest_clock_mhz": lowest, "before": state,
+                "core": threads, "others_on_core_programs_kernel": on_core, "core_percent": options.core_percent, "clock_mhz": clock, "lowest_clock_mhz": lowest, "before": state,
                 "others": busiest, "others_together": others.iter().map(|o| o.2).sum::<f64>(),
             })
         )
@@ -610,7 +626,7 @@ fn measure(built: &Built, programs: &[Program], options: &Options) {
         }
         if !kept {
             eprintln!(
-                "round {} is repeated: {rule} (others on processors {threads:?}: {on_core:.4?}; clock {clock:.0}, lowest {lowest:.0} MHz)",
+                "round {} is repeated: {rule} (others on processors {threads:?}, [programs, kernel]: {on_core:.4?}; clock {clock:.0}, lowest {lowest:.0} MHz)",
                 round + 1
             );
             continue;

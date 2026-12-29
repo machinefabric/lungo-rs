@@ -20,7 +20,7 @@ the exchanged allocators (5).
 
 For numbers worth quoting, let nothing else run on the machine, keep it on mains power, and give
 `--cpu` a core whose sibling thread is idle too. A round is discarded and repeated when anything
-else used more than 1 % of either thread of that core, or its clock fell by more than 5 %. A
+else used more than 1 % (`--core-percent N`) of either thread of that core, or its clock fell by more than 5 %. A
 round kept while another process used more than 5 % of a processor elsewhere is marked so.
 `--minutes N` ends the measuring before a round that would not fit.
 
