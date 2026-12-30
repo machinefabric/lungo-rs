@@ -13,6 +13,7 @@ struct Counting;
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    static FREED: Cell<usize> = const { Cell::new(0) };
 }
 
 fn count() {
@@ -33,6 +34,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.realloc(ptr, layout, size) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        FREED.with(|n| n.set(n.get() + 1));
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -192,4 +194,79 @@ fn test0419_comparing_large_numbers_allocates_nothing() {
             }
         }
     }
+}
+
+/// How many blocks of memory `f` frees on this thread, and what it returns.
+fn freed<R>(f: impl FnOnce() -> R) -> (usize, R) {
+    let before = FREED.with(Cell::get);
+    let r = f();
+    (FREED.with(Cell::get) - before, r)
+}
+
+/// An object that holds `fields`.
+unsafe fn node(fields: &[Obj]) -> Obj {
+    unsafe {
+        let o = lean_alloc_ctor(0, fields.len() as u32, 0);
+        for (i, f) in fields.iter().enumerate() {
+            lean_ctor_set(o, i as u32, *f);
+        }
+        o
+    }
+}
+
+/// TEST0420: freeing an object of up to 16 others allocates nothing, and frees each of them once
+#[test]
+fn test0420_freeing_an_object_of_up_to_16_others_allocates_nothing() {
+    unsafe {
+        for n in 0..=16 {
+            let fields: Vec<Obj> = (0..n).map(|i| lean_box_float(i as f64)).collect();
+            let o = node(&fields);
+            let (allocated, (blocks, ())) = allocations(|| freed(|| lean_dec(o)));
+            assert_eq!((allocated, blocks), (0, n + 1), "an object of {n} others");
+        }
+        // What something else still holds stays.
+        let held = lean_box_float(1.5);
+        lean_inc(held);
+        let o = node(&[lean_box_float(0.5), held, lean_box(3)]);
+        let (allocated, (blocks, ())) = allocations(|| freed(|| lean_dec(o)));
+        assert_eq!((allocated, blocks), (0, 2));
+        assert!(lean_is_exclusive(held));
+        assert_eq!(lean_unbox_float(held), 1.5);
+        lean_dec(held);
+    }
+}
+
+/// TEST0421: a structure of any depth and width is freed whole, on a small stack
+#[test]
+fn test0421_a_structure_of_any_depth_and_width_is_freed_whole_on_a_small_stack() {
+    // Each object of the chain also holds a number of its own. Where the next object is the last
+    // field it is freed first, and the numbers wait, one for every object above; where it is the
+    // first field, the numbers are freed on the way.
+    unsafe fn chain(length: usize, next_is_last: bool) -> Obj {
+        unsafe {
+            (0..length).fold(lean_box(0), |next, i| {
+                let number = lean_box_float(i as f64);
+                node(&if next_is_last { [number, next] } else { [next, number] })
+            })
+        }
+    }
+    let on_a_small_stack = std::thread::Builder::new().stack_size(64 * 1024).spawn(|| unsafe {
+        for length in [1, 15, 16, 17, 18, 40, 200_000] {
+            for next_is_last in [false, true] {
+                let o = chain(length, next_is_last);
+                let (allocated, (blocks, ())) = allocations(|| freed(|| lean_dec(o)));
+                // A list that grew beyond the stack is one more block, freed with the rest.
+                let list = usize::from(next_is_last && length > 16);
+                assert_eq!(blocks, 2 * length + list, "a chain of {length}, next is last: {next_is_last}");
+                assert_eq!(allocated > 0, list == 1, "a chain of {length}, next is last: {next_is_last}");
+            }
+        }
+        for width in [17, 18, 200] {
+            let fields: Vec<Obj> = (0..width).map(|_| chain(20, true)).collect();
+            let o = node(&fields);
+            let (blocks, ()) = freed(|| lean_dec(o));
+            assert_eq!(blocks, 1 + width * 40 + 1, "{width} chains in one object");
+        }
+    });
+    on_a_small_stack.expect("a thread starts").join().expect("everything was freed");
 }

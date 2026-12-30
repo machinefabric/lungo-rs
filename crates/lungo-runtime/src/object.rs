@@ -15,6 +15,7 @@
 
 use num_bigint::BigInt;
 use std::alloc::{Layout, alloc, dealloc};
+use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 
@@ -375,7 +376,7 @@ pub unsafe fn lean_dec_ref_cold(o: Obj) {
                 return;
             }
         }
-        let mut todo: Vec<Obj> = Vec::new();
+        let mut todo = ToFree::new();
         let mut o = o;
         loop {
             del_core(o, &mut todo);
@@ -387,8 +388,47 @@ pub unsafe fn lean_dec_ref_cold(o: Obj) {
     }
 }
 
+/// The objects still to be freed, last in, first out. The first ones are on the stack, so that
+/// freeing an ordinary object allocates nothing; the others are on the heap, so that a structure of
+/// any depth and width is freed without exhausting the stack.
+struct ToFree {
+    /// Written up to `len`, and full whenever `rest` holds anything. The places beyond are left
+    /// unwritten: every object is freed through here, and most have nothing to put in them.
+    first: [MaybeUninit<Obj>; 16],
+    len: usize,
+    rest: Vec<Obj>,
+}
+
+impl ToFree {
+    #[inline(always)]
+    fn new() -> Self {
+        ToFree { first: [const { MaybeUninit::uninit() }; 16], len: 0, rest: Vec::new() }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, o: Obj) {
+        match self.first.get_mut(self.len) {
+            Some(place) => {
+                place.write(o);
+                self.len += 1;
+            }
+            None => self.rest.push(o),
+        }
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<Obj> {
+        if let Some(o) = self.rest.pop() {
+            return Some(o);
+        }
+        self.len = self.len.checked_sub(1)?;
+        // SAFETY: `push` wrote every place below the old `len`.
+        Some(unsafe { self.first[self.len].assume_init() })
+    }
+}
+
 #[inline(always)]
-unsafe fn dec_into(o: Obj, todo: &mut Vec<Obj>) {
+unsafe fn dec_into(o: Obj, todo: &mut ToFree) {
     unsafe {
         if o.is_scalar() {
             return;
@@ -407,7 +447,7 @@ unsafe fn dec_into(o: Obj, todo: &mut Vec<Obj>) {
 
 /// Deletes `o`, whose reference count reached zero, queueing children that also reach zero.
 /// Deletion is iterative so that long chains of objects do not exhaust the stack.
-unsafe fn del_core(o: Obj, todo: &mut Vec<Obj>) {
+unsafe fn del_core(o: Obj, todo: &mut ToFree) {
     unsafe {
         let tag = lean_ptr_tag(o);
         if tag <= LEAN_MAX_CTOR_TAG {
