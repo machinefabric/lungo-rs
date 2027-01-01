@@ -144,8 +144,8 @@ unsafe fn free_task(t: *mut TaskObject) {
 unsafe fn alloc_task(c: Obj, prio: u32, keep_alive: bool) -> *mut TaskObject {
     unsafe {
         lean_mark_mt(c);
-        let o = lean_alloc_small_object(size_of::<TaskObject>());
-        lean_set_mt_header(o, LEAN_TASK, 0);
+        let o = lean_alloc_small_object(size_of::<TaskObject>(), LEAN_TASK, 0);
+        lean_set_mt_header(o);
         let t = to_task(o);
         ptr::addr_of_mut!((*t).value).write(AtomicPtr::new(ptr::null_mut()));
         ptr::addr_of_mut!((*t).imp).write(AtomicPtr::new(alloc_task_imp(c, prio, keep_alive)));
@@ -916,8 +916,8 @@ unsafe fn promise_new() -> Obj {
                  from an `initialize` block. Construct lazily on first use instead.",
             );
         }
-        let o = lean_alloc_small_object(size_of::<TaskObject>());
-        lean_set_mt_header(o, LEAN_TASK, 0);
+        let o = lean_alloc_small_object(size_of::<TaskObject>(), LEAN_TASK, 0);
+        lean_set_mt_header(o);
         let t = to_task(o);
         ptr::addr_of_mut!((*t).value).write(AtomicPtr::new(ptr::null_mut()));
         ptr::addr_of_mut!((*t).imp).write(AtomicPtr::new(alloc_task_imp(Obj::null(), 0, false)));

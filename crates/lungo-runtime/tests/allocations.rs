@@ -1,7 +1,7 @@
-//! What calls of the runtime allocate, counted by this test program's global allocator.
-//!
-//! The runtime allocates its objects through it as well, so a count is of every allocation a call
-//! makes: the objects it returns and whatever it needs for itself.
+//! What calls of the runtime allocate and free: the bytes of small objects, which the runtime's
+//! own memory counts, and the blocks of everything else, which this test program's global allocator
+//! counts. So a count is of all a call allocates: the objects it returns and whatever it needs for
+//! itself.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -42,11 +42,35 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// How many allocations `f` makes on this thread, and what it returns.
-fn allocations<R>(f: impl FnOnce() -> R) -> (usize, R) {
-    let before = ALLOCATIONS.with(Cell::get);
+/// What a call allocates or frees: bytes of small objects, and blocks of the global allocator.
+#[derive(Debug, PartialEq, Clone, Copy)]
+struct Memory {
+    bytes: usize,
+    blocks: usize,
+}
+
+const NOTHING: Memory = Memory { bytes: 0, blocks: 0 };
+
+/// The memory of the object `o` itself.
+unsafe fn memory_of(o: Obj) -> Memory {
+    let bytes = unsafe { lean_object_byte_size(o) };
+    if bytes <= heap::SMALL_MAX { Memory { bytes, blocks: 0 } } else { Memory { bytes: 0, blocks: 1 } }
+}
+
+/// What `f` allocates on this thread, and what it returns.
+fn allocations<R>(f: impl FnOnce() -> R) -> (Memory, R) {
+    let before = (heap::total().0, ALLOCATIONS.with(Cell::get));
     let r = f();
-    (ALLOCATIONS.with(Cell::get) - before, r)
+    let bytes = (heap::total().0 - before.0) as usize;
+    (Memory { bytes, blocks: ALLOCATIONS.with(Cell::get) - before.1 }, r)
+}
+
+/// What `f` frees on this thread, and what it returns.
+fn freed<R>(f: impl FnOnce() -> R) -> (Memory, R) {
+    let before = (heap::total().1, FREED.with(Cell::get));
+    let r = f();
+    let bytes = (heap::total().1 - before.0) as usize;
+    (Memory { bytes, blocks: FREED.with(Cell::get) - before.1 }, r)
 }
 
 /// Functions of 1 to 16 numbers, each returning them folded into a number that depends on each one's place.
@@ -116,7 +140,7 @@ fn test0416_a_call_of_a_closure_with_up_to_16_arguments_allocates_nothing_of_its
                     }
                     let (n, r) = allocations(|| lean_apply_n(f, &args[fixed..]));
                     assert_eq!(lean_unbox(r), expected(arity), "arity {arity}, {fixed} fixed, shared: {shared}");
-                    assert_eq!(n, 0, "arity {arity}, {fixed} fixed, shared: {shared}");
+                    assert_eq!(n, NOTHING, "arity {arity}, {fixed} fixed, shared: {shared}");
                     if shared {
                         lean_dec(f);
                     }
@@ -129,7 +153,7 @@ fn test0416_a_call_of_a_closure_with_up_to_16_arguments_allocates_nothing_of_its
             let over: Vec<Obj> = std::iter::once(lean_box(0)).chain(args).collect();
             let (n, r) = allocations(|| lean_apply_n(f, &over));
             assert_eq!(lean_unbox(r), expected(arity), "{arity} arguments too many");
-            assert_eq!(n, 0, "{arity} arguments too many");
+            assert_eq!(n, NOTHING, "{arity} arguments too many");
         }
     }
 }
@@ -145,8 +169,8 @@ fn test0417_pushing_a_character_allocates_only_the_string_it_grows_or_copies_int
                 let capacity = lean_string_capacity(s);
                 let (n, r) = allocations(|| lean_string_push(s, c as u32));
                 let moved = lean_string_capacity(r) != capacity;
-                assert_eq!(n, moved as usize, "{c:?} pushed to {i} of them");
-                grown += n;
+                assert_eq!(n, if moved { memory_of(r) } else { NOTHING }, "{c:?} pushed to {i} of them");
+                grown += moved as usize;
                 s = r;
             }
             assert!((1..20).contains(&grown), "the string of {c:?} grew {grown} times");
@@ -154,7 +178,7 @@ fn test0417_pushing_a_character_allocates_only_the_string_it_grows_or_copies_int
 
             lean_inc(s);
             let (n, copy) = allocations(|| lean_string_push(s, c as u32));
-            assert_eq!(n, 1, "{c:?} pushed to a shared string");
+            assert_eq!(n, memory_of(copy), "{c:?} pushed to a shared string");
             assert_eq!(lean_string_str(copy), String::from(c).repeat(1001));
             assert_eq!(lean_string_str(s), String::from(c).repeat(1000));
             lean_dec(copy);
@@ -180,7 +204,7 @@ fn test0419_comparing_large_numbers_allocates_nothing() {
                 let (n, r) =
                     allocations(|| (lean_nat_dec_lt(*a, *b), lean_nat_dec_le(*a, *b), lean_nat_dec_eq(*a, *b)));
                 assert_eq!(r, ((i < j) as u8, (i <= j) as u8, (i == j) as u8), "Nat {i} and {j}");
-                assert_eq!(n, 0, "Nat {i} and {j}");
+                assert_eq!(n, NOTHING, "Nat {i} and {j}");
             }
         }
         let ordered = ["-18446744073709551616", "-2147483649", "-7", "0", "7", "2147483648", "18446744073709551616"]
@@ -190,17 +214,10 @@ fn test0419_comparing_large_numbers_allocates_nothing() {
                 let (n, r) =
                     allocations(|| (lean_int_dec_lt(*a, *b), lean_int_dec_le(*a, *b), lean_int_dec_eq(*a, *b)));
                 assert_eq!(r, ((i < j) as u8, (i <= j) as u8, (i == j) as u8), "Int {i} and {j}");
-                assert_eq!(n, 0, "Int {i} and {j}");
+                assert_eq!(n, NOTHING, "Int {i} and {j}");
             }
         }
     }
-}
-
-/// How many blocks of memory `f` frees on this thread, and what it returns.
-fn freed<R>(f: impl FnOnce() -> R) -> (usize, R) {
-    let before = FREED.with(Cell::get);
-    let r = f();
-    (FREED.with(Cell::get) - before, r)
 }
 
 /// An object that holds `fields`.
@@ -221,15 +238,17 @@ fn test0420_freeing_an_object_of_up_to_16_others_allocates_nothing() {
         for n in 0..=16 {
             let fields: Vec<Obj> = (0..n).map(|i| lean_box_float(i as f64)).collect();
             let o = node(&fields);
-            let (allocated, (blocks, ())) = allocations(|| freed(|| lean_dec(o)));
-            assert_eq!((allocated, blocks), (0, n + 1), "an object of {n} others");
+            let (allocated, (freed, ())) = allocations(|| freed(|| lean_dec(o)));
+            // Each number takes 16 bytes.
+            let whole = Memory { bytes: 8 + n * 8 + n * 16, blocks: 0 };
+            assert_eq!((allocated, freed), (NOTHING, whole), "an object of {n} others");
         }
         // What something else still holds stays.
         let held = lean_box_float(1.5);
         lean_inc(held);
         let o = node(&[lean_box_float(0.5), held, lean_box(3)]);
-        let (allocated, (blocks, ())) = allocations(|| freed(|| lean_dec(o)));
-        assert_eq!((allocated, blocks), (0, 2));
+        let (allocated, (freed, ())) = allocations(|| freed(|| lean_dec(o)));
+        assert_eq!((allocated, freed), (NOTHING, Memory { bytes: 32 + 16, blocks: 0 }));
         assert!(lean_is_exclusive(held));
         assert_eq!(lean_unbox_float(held), 1.5);
         lean_dec(held);
@@ -254,18 +273,22 @@ fn test0421_a_structure_of_any_depth_and_width_is_freed_whole_on_a_small_stack()
         for length in [1, 15, 16, 17, 18, 40, 200_000] {
             for next_is_last in [false, true] {
                 let o = chain(length, next_is_last);
-                let (allocated, (blocks, ())) = allocations(|| freed(|| lean_dec(o)));
+                let (allocated, (freed, ())) = allocations(|| freed(|| lean_dec(o)));
                 // A list that grew beyond the stack is one more block, freed with the rest.
                 let list = usize::from(next_is_last && length > 16);
-                assert_eq!(blocks, 2 * length + list, "a chain of {length}, next is last: {next_is_last}");
-                assert_eq!(allocated > 0, list == 1, "a chain of {length}, next is last: {next_is_last}");
+                let whole = Memory { bytes: length * (24 + 16), blocks: list };
+                assert_eq!(freed, whole, "a chain of {length}, next is last: {next_is_last}");
+                assert_eq!(allocated.bytes, 0, "a chain of {length}, next is last: {next_is_last}");
+                assert_eq!(allocated.blocks > 0, list == 1, "a chain of {length}, next is last: {next_is_last}");
             }
         }
         for width in [17, 18, 200] {
             let fields: Vec<Obj> = (0..width).map(|_| chain(20, true)).collect();
             let o = node(&fields);
-            let (blocks, ()) = freed(|| lean_dec(o));
-            assert_eq!(blocks, 1 + width * 40 + 1, "{width} chains in one object");
+            let own = memory_of(o);
+            let (freed, ()) = freed(|| lean_dec(o));
+            let whole = Memory { bytes: own.bytes + width * 20 * (24 + 16), blocks: own.blocks + 1 };
+            assert_eq!(freed, whole, "{width} chains in one object");
         }
     });
     on_a_small_stack.expect("a thread starts").join().expect("everything was freed");

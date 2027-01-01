@@ -13,6 +13,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+use crate::heap;
 use num_bigint::BigInt;
 use std::alloc::{Layout, alloc, dealloc};
 use std::mem::MaybeUninit;
@@ -50,6 +51,8 @@ const LEAN_RC_STUCK_ST: i32 = i32::MIN + LEAN_RC_INC_MAX as i32;
 #[repr(C)]
 pub struct Object {
     rc: AtomicI32,
+    /// The size of a small object in bytes, a multiple of 8; 0 for a large one, whose size stands
+    /// before it ([`PREFIX`]).
     cs_sz: u16,
     other: u8,
     tag: u8,
@@ -197,12 +200,48 @@ pub unsafe fn lean_is_shared(o: Obj) -> bool {
 // Allocation
 // ---------------------------------------------------------------------------------------------
 
-/// Bytes reserved before every object to record its allocation size.
+/// Bytes before a large object that record its size.
 const PREFIX: usize = 8;
 const ALIGN: usize = 8;
 
-/// Allocates `sz` bytes for an object. The header is left for the caller to initialize.
-pub unsafe fn lean_alloc_object(sz: usize) -> Obj {
+/// Allocates an object of `sz` bytes with the header of one that its caller alone owns.
+#[inline(always)]
+pub unsafe fn lean_alloc_object(sz: usize, tag: u8, other: u8) -> Obj {
+    unsafe { if sz <= heap::SMALL_MAX { alloc_small(sz, 0, tag, other) } else { alloc_large(sz, tag, other) } }
+}
+
+/// Allocates a small object (constructor, thunk, reference, task, big number, external),
+/// counting one heartbeat as Lean's `lean_alloc_small_object` does.
+#[inline(always)]
+pub unsafe fn lean_alloc_small_object(sz: usize, tag: u8, other: u8) -> Obj {
+    unsafe {
+        if sz <= heap::SMALL_MAX {
+            alloc_small(sz, 1, tag, other)
+        } else {
+            heap::add_heartbeat();
+            alloc_large(sz, tag, other)
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn alloc_small(sz: usize, beats: u64, tag: u8, other: u8) -> Obj {
+    unsafe {
+        let size = heap::round(sz);
+        let base = heap::alloc(size, beats);
+        if size != sz {
+            // The bytes that fill up the last word are zero, as in Lean's runtime: maximal sharing
+            // compares whole words.
+            (base.add(size - 8) as *mut u64).write(0);
+        }
+        let o = base as *mut Object;
+        o.write(Object { rc: AtomicI32::new(1), cs_sz: size as u16, other, tag });
+        Obj(o)
+    }
+}
+
+#[inline(never)]
+unsafe fn alloc_large(sz: usize, tag: u8, other: u8) -> Obj {
     let total = sz.checked_add(PREFIX).unwrap_or_else(|| lean_internal_panic_out_of_memory());
     let layout = Layout::from_size_align(total, ALIGN).unwrap_or_else(|_| lean_internal_panic_out_of_memory());
     unsafe {
@@ -211,24 +250,48 @@ pub unsafe fn lean_alloc_object(sz: usize) -> Obj {
             lean_internal_panic_out_of_memory();
         }
         (base as *mut usize).write(sz);
-        Obj(base.add(PREFIX) as *mut Object)
+        let o = base.add(PREFIX) as *mut Object;
+        o.write(Object { rc: AtomicI32::new(1), cs_sz: 0, other, tag });
+        Obj(o)
     }
 }
 
-/// Allocates a small object (constructor, thunk, reference, task, big number, external),
-/// counting one heartbeat as Lean's `lean_alloc_small_object` does.
-#[inline]
-pub unsafe fn lean_alloc_small_object(sz: usize) -> Obj {
-    crate::io::inc_heartbeat();
-    unsafe { lean_alloc_object(sz) }
-}
-
-/// The number of bytes allocated for `o`.
+/// The number of bytes allocated for `o`, without what fills up its last word if it is large.
 pub unsafe fn lean_object_byte_size(o: Obj) -> usize {
-    unsafe { *((o.0 as *mut u8).sub(PREFIX) as *const usize) }
+    unsafe {
+        match (*o.0).cs_sz {
+            0 => *((o.0 as *mut u8).sub(PREFIX) as *const usize),
+            size => size as usize,
+        }
+    }
 }
 
+#[inline(always)]
 unsafe fn dealloc_object(o: Obj) {
+    unsafe {
+        match (*o.0).cs_sz {
+            0 => dealloc_large(o),
+            size => heap::free(o.0 as *mut u8, size as usize),
+        }
+    }
+}
+
+/// [`dealloc_object`], returning the bytes the caller has yet to pass to [`heap::count_freed`].
+#[inline(always)]
+unsafe fn dealloc_uncounted(o: Obj) -> usize {
+    unsafe {
+        let size = (*o.0).cs_sz as usize;
+        if size == 0 {
+            dealloc_large(o);
+        } else {
+            heap::free_uncounted(o.0 as *mut u8, size);
+        }
+        size
+    }
+}
+
+#[inline(never)]
+unsafe fn dealloc_large(o: Obj) {
     unsafe {
         let base = (o.0 as *mut u8).sub(PREFIX);
         let sz = *(base as *const usize);
@@ -237,6 +300,7 @@ unsafe fn dealloc_object(o: Obj) {
 }
 
 /// Releases the memory of `o` without touching the objects it references.
+#[inline]
 pub unsafe fn lean_free_object(o: Obj) {
     unsafe {
         if lean_ptr_tag(o) == LEAN_MPZ {
@@ -253,20 +317,11 @@ pub unsafe fn lean_del_object(o: Obj) {
     }
 }
 
+/// Makes `o`, which is new, one that is shared between threads from the start (reference count
+/// `-1`), as Lean's task objects are.
 #[inline(always)]
-pub unsafe fn lean_set_st_header(o: Obj, tag: u8, other: u8) {
-    unsafe {
-        ptr::write(o.0, Object { rc: AtomicI32::new(1), cs_sz: 0, other, tag });
-    }
-}
-
-/// Initializes the header of an object that is shared between threads from the start
-/// (reference count `-1`), as Lean's task objects are.
-#[inline(always)]
-pub unsafe fn lean_set_mt_header(o: Obj, tag: u8, other: u8) {
-    unsafe {
-        ptr::write(o.0, Object { rc: AtomicI32::new(-1), cs_sz: 0, other, tag });
-    }
+pub unsafe fn lean_set_mt_header(o: Obj) {
+    unsafe { set_rc(o, -1) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -378,13 +433,20 @@ pub unsafe fn lean_dec_ref_cold(o: Obj) {
         }
         let mut todo = ToFree::new();
         let mut o = o;
+        // The bytes of small objects freed, and not yet told to the heap.
+        let mut bytes = 0;
         loop {
-            del_core(o, &mut todo);
+            bytes += del_core(o, &mut todo);
+            if bytes > heap::COUNT_BY {
+                heap::count_freed(bytes);
+                bytes = 0;
+            }
             match todo.pop() {
                 Some(next) => o = next,
-                None => return,
+                None => break,
             }
         }
+        heap::count_freed(bytes);
     }
 }
 
@@ -446,8 +508,10 @@ unsafe fn dec_into(o: Obj, todo: &mut ToFree) {
 }
 
 /// Deletes `o`, whose reference count reached zero, queueing children that also reach zero.
-/// Deletion is iterative so that long chains of objects do not exhaust the stack.
-unsafe fn del_core(o: Obj, todo: &mut ToFree) {
+/// Deletion is iterative so that long chains of objects do not exhaust the stack. Returns the bytes
+/// the caller has yet to pass to [`heap::count_freed`].
+#[inline(always)]
+unsafe fn del_core(o: Obj, todo: &mut ToFree) -> usize {
     unsafe {
         let tag = lean_ptr_tag(o);
         if tag <= LEAN_MAX_CTOR_TAG {
@@ -456,8 +520,7 @@ unsafe fn del_core(o: Obj, todo: &mut ToFree) {
             for i in 0..n as usize {
                 dec_into(*fields.add(i), todo);
             }
-            dealloc_object(o);
-            return;
+            return dealloc_uncounted(o);
         }
         match tag {
             LEAN_CLOSURE => {
@@ -466,7 +529,7 @@ unsafe fn del_core(o: Obj, todo: &mut ToFree) {
                 for i in 0..n as usize {
                     dec_into(*args.add(i), todo);
                 }
-                dealloc_object(o);
+                dealloc_uncounted(o)
             }
             LEAN_ARRAY => {
                 let n = lean_array_size(o);
@@ -474,10 +537,13 @@ unsafe fn del_core(o: Obj, todo: &mut ToFree) {
                 for i in 0..n {
                     dec_into(*data.add(i), todo);
                 }
-                dealloc_object(o);
+                dealloc_uncounted(o)
             }
-            LEAN_SCALAR_ARRAY | LEAN_STRING => dealloc_object(o),
-            LEAN_MPZ => lean_free_object(o),
+            LEAN_SCALAR_ARRAY | LEAN_STRING => dealloc_uncounted(o),
+            LEAN_MPZ => {
+                lean_free_object(o);
+                0
+            }
             LEAN_THUNK => {
                 let t = o.0 as *mut ThunkObject;
                 let c = Obj((*t).closure.load(Ordering::Acquire));
@@ -488,21 +554,27 @@ unsafe fn del_core(o: Obj, todo: &mut ToFree) {
                 if !v.is_null() {
                     dec_into(v, todo);
                 }
-                dealloc_object(o);
+                dealloc_uncounted(o)
             }
             LEAN_REF => {
                 let v = (*(o.0 as *mut RefObject)).value;
                 if !v.is_null() {
                     dec_into(v, todo);
                 }
-                dealloc_object(o);
+                dealloc_uncounted(o)
             }
-            LEAN_TASK => crate::task::deactivate_task(o),
-            LEAN_PROMISE => crate::task::deactivate_promise(o),
+            LEAN_TASK => {
+                crate::task::deactivate_task(o);
+                0
+            }
+            LEAN_PROMISE => {
+                crate::task::deactivate_promise(o);
+                0
+            }
             LEAN_EXTERNAL => {
                 let e = o.0 as *mut ExternalObject;
                 ((*(*e).class).finalize)((*e).data);
-                dealloc_object(o);
+                dealloc_uncounted(o)
             }
             _ => lean_internal_panic_unreachable(),
         }
@@ -627,9 +699,11 @@ pub unsafe fn lean_alloc_ctor(tag: u32, num_objs: u32, scalar_sz: usize) -> Obj 
         tag <= LEAN_MAX_CTOR_TAG as u32 && num_objs < LEAN_MAX_CTOR_FIELDS && scalar_sz < LEAN_MAX_CTOR_SCALARS_SIZE
     );
     unsafe {
-        let o = lean_alloc_small_object(size_of::<Object>() + size_of::<Obj>() * num_objs as usize + scalar_sz);
-        lean_set_st_header(o, tag as u8, num_objs as u8);
-        o
+        lean_alloc_small_object(
+            size_of::<Object>() + size_of::<Obj>() * num_objs as usize + scalar_sz,
+            tag as u8,
+            num_objs as u8,
+        )
     }
 }
 
@@ -726,8 +800,7 @@ pub unsafe fn lean_closure_arg_cptr(o: Obj) -> *mut Obj {
 pub unsafe fn lean_alloc_closure(fun: *const (), arity: u32, num_fixed: u32) -> Obj {
     debug_assert!(arity > 0 && num_fixed < arity);
     unsafe {
-        let o = lean_alloc_object(size_of::<ClosureObject>() + size_of::<Obj>() * num_fixed as usize);
-        lean_set_st_header(o, LEAN_CLOSURE, 0);
+        let o = lean_alloc_object(size_of::<ClosureObject>() + size_of::<Obj>() * num_fixed as usize, LEAN_CLOSURE, 0);
         let c = o.0 as *mut ClosureObject;
         (*c).fun = fun;
         (*c).arity = arity as u16;
@@ -765,8 +838,7 @@ pub unsafe fn lean_alloc_array(size: usize, capacity: usize) -> Obj {
         .and_then(|b| b.checked_add(size_of::<ArrayObject>()))
         .unwrap_or_else(|| lean_internal_panic_overflow());
     unsafe {
-        let o = lean_alloc_object(bytes);
-        lean_set_st_header(o, LEAN_ARRAY, 0);
+        let o = lean_alloc_object(bytes, LEAN_ARRAY, 0);
         let a = o.0 as *mut ArrayObject;
         (*a).size = size;
         (*a).capacity = capacity;
@@ -823,8 +895,7 @@ pub unsafe fn lean_alloc_sarray(elem_size: u32, size: usize, capacity: usize) ->
         .and_then(|b| b.checked_add(size_of::<SArrayObject>()))
         .unwrap_or_else(|| lean_internal_panic_overflow());
     unsafe {
-        let o = lean_alloc_object(bytes);
-        lean_set_st_header(o, LEAN_SCALAR_ARRAY, elem_size as u8);
+        let o = lean_alloc_object(bytes, LEAN_SCALAR_ARRAY, elem_size as u8);
         let a = o.0 as *mut SArrayObject;
         (*a).size = size;
         (*a).capacity = capacity;
@@ -912,8 +983,7 @@ pub struct StringObject {
 pub unsafe fn lean_alloc_string(size: usize, capacity: usize, len: usize) -> Obj {
     let bytes = capacity.checked_add(size_of::<StringObject>()).unwrap_or_else(|| lean_internal_panic_overflow());
     unsafe {
-        let o = lean_alloc_object(bytes);
-        lean_set_st_header(o, LEAN_STRING, 0);
+        let o = lean_alloc_object(bytes, LEAN_STRING, 0);
         let s = o.0 as *mut StringObject;
         (*s).size = size;
         (*s).capacity = capacity;
@@ -997,8 +1067,7 @@ pub struct MpzObject {
 /// responsibility of the numeric primitives.
 pub fn alloc_mpz(value: BigInt) -> Obj {
     unsafe {
-        let o = lean_alloc_small_object(size_of::<MpzObject>());
-        lean_set_st_header(o, LEAN_MPZ, 0);
+        let o = lean_alloc_small_object(size_of::<MpzObject>(), LEAN_MPZ, 0);
         ptr::addr_of_mut!((*(o.0 as *mut MpzObject)).value).write(value);
         o
     }
@@ -1036,8 +1105,7 @@ pub unsafe fn lean_thunk_ptr(o: Obj) -> *mut ThunkObject {
 
 pub unsafe fn alloc_ref(value: Obj) -> Obj {
     unsafe {
-        let o = lean_alloc_small_object(size_of::<RefObject>());
-        lean_set_st_header(o, LEAN_REF, 0);
+        let o = lean_alloc_small_object(size_of::<RefObject>(), LEAN_REF, 0);
         (*(o.0 as *mut RefObject)).value = value;
         o
     }
@@ -1045,8 +1113,7 @@ pub unsafe fn alloc_ref(value: Obj) -> Obj {
 
 pub unsafe fn alloc_thunk(value: Obj, closure: Obj) -> Obj {
     unsafe {
-        let o = lean_alloc_small_object(size_of::<ThunkObject>());
-        lean_set_st_header(o, LEAN_THUNK, 0);
+        let o = lean_alloc_small_object(size_of::<ThunkObject>(), LEAN_THUNK, 0);
         let t = o.0 as *mut ThunkObject;
         ptr::addr_of_mut!((*t).value).write(AtomicPtr::new(value.0));
         ptr::addr_of_mut!((*t).closure).write(AtomicPtr::new(closure.0));
@@ -1074,8 +1141,7 @@ pub struct ExternalObject {
 
 pub unsafe fn lean_alloc_external(class: &'static ExternalClass, data: *mut ()) -> Obj {
     unsafe {
-        let o = lean_alloc_small_object(size_of::<ExternalObject>());
-        lean_set_st_header(o, LEAN_EXTERNAL, 0);
+        let o = lean_alloc_small_object(size_of::<ExternalObject>(), LEAN_EXTERNAL, 0);
         let e = o.0 as *mut ExternalObject;
         (*e).class = class;
         (*e).data = data;
@@ -1093,11 +1159,7 @@ pub unsafe fn lean_get_external_data(o: Obj) -> *mut () {
 
 /// Allocates a raw object for runtime-internal structures (tasks, promises), with `tag`.
 pub unsafe fn alloc_raw(size: usize, tag: u8) -> Obj {
-    unsafe {
-        let o = lean_alloc_object(size);
-        lean_set_st_header(o, tag, 0);
-        o
-    }
+    unsafe { lean_alloc_object(size, tag, 0) }
 }
 
 /// Releases the memory of a runtime-internal object without inspecting its tag.

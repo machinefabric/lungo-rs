@@ -1182,21 +1182,6 @@ pub fn mark_end_initialization() {
 }
 
 // =============================================================================================
-// Heartbeats
-// =============================================================================================
-
-thread_local! {
-    static HEARTBEATS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Counts one heartbeat (`lean_inc_heartbeat`): Lean's runtime counts one per small-object
-/// allocation.
-#[inline]
-pub fn inc_heartbeat() {
-    HEARTBEATS.with(|h| h.set(h.get().wrapping_add(1)));
-}
-
-// =============================================================================================
 // Clocks
 // =============================================================================================
 
@@ -1938,14 +1923,14 @@ pub mod externs {
 
         /* getNumHeartbeats : BaseIO Nat */
         fn lean_io_get_num_heartbeats() -> obj {
-            crate::nat::lean_uint64_to_nat(HEARTBEATS.with(|h| h.get()))
+            crate::nat::lean_uint64_to_nat(crate::heap::heartbeats())
         }
 
         /* setHeartbeats (count : Nat) : BaseIO Unit */
         fn lean_io_set_heartbeats(count: obj) -> obj {
             let n = crate::uint::externs::lean_uint64_of_nat(count);
             lean_dec(count);
-            HEARTBEATS.with(|h| h.set(n));
+            crate::heap::set_heartbeats(n);
             lean_box(0)
         }
 
@@ -2786,7 +2771,7 @@ mod tests {
     fn test0187_heartbeats_are_per_thread_counters() {
         unsafe {
             lean_io_set_heartbeats(lean_box(41));
-            inc_heartbeat();
+            lean_dec(crate::object::alloc_ref(lean_box(0)));
             let n = lean_io_get_num_heartbeats();
             assert_eq!(lean_unbox(n), 42);
         }

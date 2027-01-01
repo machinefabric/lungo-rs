@@ -69,6 +69,7 @@ uint32_t lungo_abi_v3(void);
 typedef struct lungo_object {
     /* > 0: owned by one thread; < 0: shared between threads; 0: persistent. */
     int32_t rc;
+    /* The runtime's: how it allocated the object. */
     uint16_t cs_sz;
     uint8_t other;
     uint8_t tag;

@@ -12,6 +12,7 @@
 pub mod apply;
 pub mod exports;
 pub mod header;
+pub mod heap;
 pub mod init;
 pub mod object;
 pub mod panic;

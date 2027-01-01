@@ -7,10 +7,10 @@ Rust API.
 
 ```toml
 [dependencies]
-lungo = "1.145.212"
+lungo = "1.146.239"
 
 [build-dependencies]
-lungo-build = "1.145.212"
+lungo-build = "1.146.239"
 ```
 
 Use the same version of both: generated code runs on exactly the runtime it was generated for.
