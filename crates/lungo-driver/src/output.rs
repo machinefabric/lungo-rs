@@ -21,6 +21,8 @@ pub struct BuildInfo {
     pub lungo_version: String,
     pub runtime_abi: u32,
     pub worker_identity: String,
+    /// Whether the program was compiled as a whole, or each function as Lean compiled it.
+    pub whole_program: bool,
     /// Input files with their content digests: the project's relative to the Lean project
     /// directory, a Lake dependency's as `<package:NAME>/…`, relative to that package's directory.
     pub input_digests: BTreeMap<String, String>,
@@ -101,6 +103,7 @@ impl BuildInfo {
             lungo_version: env!("CARGO_PKG_VERSION").into(),
             runtime_abi: lungo_runtime::ABI_VERSION,
             worker_identity: ctx.worker_identity.clone(),
+            whole_program: analysis.whole_program,
             input_digests,
             project,
             link_directives: link_directives.to_vec(),
@@ -420,6 +423,7 @@ mod platform_product_tests {
             lean_githash: "g".into(),
             bir_version: 1,
             adapter_version: 1,
+            whole_program: true,
             lungo_version: "1".into(),
             runtime_abi: 1,
             worker_identity: "w".into(),
@@ -553,7 +557,11 @@ mod platform_product_tests {
 
     /// Every file under `dir` with the SHA-256 of what it holds, as read back from the disk.
     fn on_disk(dir: &Path) -> BTreeMap<PathBuf, String> {
-        file_paths(dir).unwrap().into_iter().map(|rel| (dir.join(&rel), sha256(&fs::read(dir.join(rel)).unwrap()))).collect()
+        file_paths(dir)
+            .unwrap()
+            .into_iter()
+            .map(|rel| (dir.join(&rel), sha256(&fs::read(dir.join(rel)).unwrap())))
+            .collect()
     }
 
     /// TEST0401: A publication returns every file the output holds after it, the build record

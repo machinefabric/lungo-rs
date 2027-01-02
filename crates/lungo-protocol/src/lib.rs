@@ -8,7 +8,7 @@ use lungo_bir::{ExternEntry, IrType, Param, Program};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 const MAGIC: &[u8; 4] = b"LNGF";
 const HEADER_SIZE: usize = 17;
 /// Nesting permitted in a response: bounded by the control-flow nesting of compiled code.
@@ -112,6 +112,9 @@ pub struct Request {
     /// Modules loaded for their assurance records only: imported into the environment the worker
     /// reads, never part of the program.
     pub assurance_modules: Vec<String>,
+    /// Whether the whole-program stage compiles the program, or each function is taken as Lean
+    /// compiled it.
+    pub whole_program: bool,
 }
 
 /// The modules whose code the program is made of.

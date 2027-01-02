@@ -71,6 +71,11 @@ pub struct LeanOptions {
     pub deny_sorry: bool,
     pub deny_axioms: bool,
     pub deny_unsafe: bool,
+    /// Compile the program as a whole: functions are merged into their callers and objects passed
+    /// as their fields wherever they come from, by transformations proved to change nothing
+    /// (`lungo-rs/whole-program`), before Lean's own last passes. Without it each function is
+    /// translated as Lean compiled it.
+    pub whole_program: bool,
     /// Keep compiled workers in the build's work directory instead of the shared cache.
     pub hermetic_worker_cache: bool,
     /// Run the worker with a minimal environment.
@@ -102,6 +107,7 @@ impl Default for LeanOptions {
             deny_sorry: true,
             deny_axioms: false,
             deny_unsafe: false,
+            whole_program: true,
             hermetic_worker_cache: false,
             hermetic: false,
             worker_timeout: None,
@@ -138,6 +144,12 @@ impl LeanOptions {
     /// into the program.
     pub fn assurance_module(mut self, module: impl Into<String>) -> Self {
         self.assurance_modules.push(module.into());
+        self
+    }
+
+    /// Compiles the program as a whole (the default), or translates each function as Lean compiled it.
+    pub fn whole_program(mut self, whole: bool) -> Self {
+        self.whole_program = whole;
         self
     }
 
@@ -278,6 +290,7 @@ impl LeanOptions {
             diagnostics: DiagnosticOptions { max_errors: self.max_errors },
             runtime_exports: lungo_runtime::exports::REQUIRED.iter().map(|e| e.symbol.to_owned()).collect(),
             assurance_modules: self.assurance_modules.clone(),
+            whole_program: self.whole_program,
         }
     }
 
@@ -312,7 +325,9 @@ impl LeanOptions {
         let Response { toolchain, diagnostics, outcome, .. } = response;
         match outcome {
             Outcome::Failure => Err(Error::Worker { toolchain: format!("v{}", toolchain.lean_version), diagnostics }),
-            Outcome::Success(success) => Ok(Analysis { success: *success, toolchain, warnings: diagnostics }),
+            Outcome::Success(success) => {
+                Ok(Analysis { success: *success, toolchain, warnings: diagnostics, whole_program: self.whole_program })
+            }
         }
     }
 
@@ -523,6 +538,8 @@ pub struct Analysis {
     pub success: Success,
     pub toolchain: lungo_protocol::WorkerToolchain,
     pub warnings: Vec<lungo_protocol::Diagnostic>,
+    /// Whether the program was compiled as a whole (see [`LeanOptions::whole_program`]).
+    pub whole_program: bool,
 }
 
 /// Identifies everything a build's output depends on besides the input files.

@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Version of the worker adapter this crate is built for; the worker reports its own.
-pub const ADAPTER_VERSION: u32 = 4;
+pub const ADAPTER_VERSION: u32 = 5;
 
 /// The worker's Lean sources shared by every supported Lean release, distributed with this crate
 /// and compiled against each project's toolchain.
@@ -32,7 +32,9 @@ pub const WORKER_SOURCES: &[(&str, &str)] = &[
     ("LungoWorker/Lake.lean", include_str!("../worker/LungoWorker/Lake.lean")),
     ("LungoWorker/LCNFAdapter.lean", include_str!("../worker/LungoWorker/LCNFAdapter.lean")),
     ("LungoWorker/Protocol.lean", include_str!("../worker/LungoWorker/Protocol.lean")),
+    ("LungoWorker/Whole.lean", include_str!("../worker/LungoWorker/Whole.lean")),
     ("LungoWorker/Whole/Code.lean", include_str!("../worker/LungoWorker/Whole/Code.lean")),
+    ("LungoWorker/Whole/Convert.lean", include_str!("../worker/LungoWorker/Whole/Convert.lean")),
 ];
 
 /// The path of the module holding what differs between Lean releases.

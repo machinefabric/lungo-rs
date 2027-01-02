@@ -12,7 +12,7 @@ namespace LungoWorker.Protocol
 
 open Cbor
 
-def version : Nat := 5
+def version : Nat := 6
 
 def requestKind : UInt8 := 1
 def responseKind : UInt8 := 2
@@ -58,6 +58,9 @@ structure Request where
   /-- Modules loaded for their assurance records only: imported into the environment the worker
   reads, never part of the program. -/
   assuranceModules : Array String
+  /-- Whether the whole-program stage compiles the program, or each function is taken as Lean
+  compiled it. -/
+  wholeProgram : Bool
 
 private def strings (v : Value) : Except String (Array String) := do
   (← v.asArray).mapM (·.asString)
@@ -65,7 +68,7 @@ private def strings (v : Value) : Except String (Array String) := do
 def decodeRequest (v : Value) : Except String Request := do
   v.checkFields ["protocol_version", "bridge_version", "project_root", "roots",
     "export_policy", "host_triple", "target", "compiler_options", "hermetic", "diagnostics",
-    "runtime_exports", "assurance_modules"]
+    "runtime_exports", "assurance_modules", "whole_program"]
   let protocolVersion ← (← v.field "protocol_version").asNat
   if protocolVersion != version then
     throw s!"request uses protocol version {protocolVersion}; this worker implements {version}"
@@ -114,6 +117,7 @@ def decodeRequest (v : Value) : Except String Request := do
     maxErrors := ← (← diagnostics.field "max_errors").asNat
     runtimeExports := ← strings (← v.field "runtime_exports")
     assuranceModules := ← strings (← v.field "assurance_modules")
+    wholeProgram := ← (← v.field "whole_program").asBool
   }
 
 private def readLE (data : ByteArray) (start count : Nat) : Nat := Id.run do

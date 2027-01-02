@@ -9,15 +9,16 @@ include!(concat!(env!("OUT_DIR"), "/programs.rs"));
 fn main() {
     let mut args = std::env::args().skip(1);
     let (Some(backend), Some(name)) = (args.next(), args.next()) else {
-        eprintln!("usage: conformance rust|c PROGRAM [ARGS...]");
+        eprintln!("usage: conformance rust|rust-by-function|c PROGRAM [ARGS...]");
         std::process::exit(2);
     };
     let args: Vec<String> = args.collect();
     let code = match backend.as_str() {
         "rust" => run_rust(&name, args),
+        "rust-by-function" => run_rust(&format!("{name}_by_function"), args),
         "c" => run_c(&name, args),
         _ => {
-            eprintln!("unknown backend {backend:?}: expected rust or c");
+            eprintln!("unknown backend {backend:?}: expected rust, rust-by-function or c");
             std::process::exit(2);
         }
     };

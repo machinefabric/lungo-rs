@@ -53,9 +53,13 @@ fn main() -> lungo_build::Result<()> {
         let name = exe["name"].as_str().expect("executable name");
         let root = exe["root"].as_str().expect("executable root module");
         let cfg = lungo_build::configure().root_module(root).name(name);
-        cfg.clone().compile_lean(project)?;
-        writeln!(dispatch, "#[allow(dead_code)]\nmod p_{name} {{ lungo::include_lean!({name:?}); }}").unwrap();
-        writeln!(rust_arms, "        {name:?} => Some(p_{name}::__lean_main_with(args)),").unwrap();
+        // As one program, which is how lungo compiles by default, and function by function.
+        for (suffix, whole) in [("", true), ("_by_function", false)] {
+            let name = format!("{name}{suffix}");
+            cfg.clone().name(&name).whole_program(whole).compile_lean(project)?;
+            writeln!(dispatch, "#[allow(dead_code)]\nmod p_{name} {{ lungo::include_lean!({name:?}); }}").unwrap();
+            writeln!(rust_arms, "        {name:?} => Some(p_{name}::__lean_main_with(args)),").unwrap();
+        }
 
         let analysis = cfg.analyze(project, &env)?;
         write_bridge_ir(&out, name, &analysis);

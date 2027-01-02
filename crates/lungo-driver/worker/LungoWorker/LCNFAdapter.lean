@@ -19,6 +19,9 @@ open Lean Lean.IR
 structure IRIndex where
   env : Environment
   cache : Std.HashMap Nat (Std.HashMap Name Decl) := {}
+  /-- The functions the whole-program stage compiled, which stand for what Lean stored, each with the
+  module of the definition it comes from. -/
+  whole : Std.HashMap Name (Decl × Nat) := {}
 
 /-- The final compiler declarations of module `modIdx`, keyed by name. -/
 def moduleDecls (idx : IRIndex) (modIdx : Nat) : Std.HashMap Name Decl × IRIndex :=
@@ -34,6 +37,7 @@ def moduleName (env : Environment) (modIdx : Nat) : Name :=
 
 /-- Looks up the executable compiler declaration of `n`. -/
 def find (idx : IRIndex) (n : Name) : WorkerM (Decl × Nat × IRIndex) := do
+  if let some (d, modIdx) := idx.whole[n]? then return (d, modIdx, idx)
   let some modIdx := idx.env.getModuleIdxFor? n
     | fail .adapter s!"compiler declaration '{n}' is referenced but not owned by any imported module" (some n.toString)
   let (m, idx) := moduleDecls idx modIdx.toNat

@@ -42,3 +42,17 @@ allocator = true
 [json]
 size = 320000
 allocator = true
+[matmul]
+size = 480
+[loopstate]
+size = 600000000
+[hashmap]
+size = 60000000
+[sieve]
+size = 40000000
+[interp]
+size = 36000000
+[churn]
+size = 450000
+[kept]
+size = 60000000

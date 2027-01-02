@@ -1,0 +1,5 @@
+name = "whole"
+defaultTargets = ["Whole"]
+
+[[lean_lib]]
+name = "Whole"

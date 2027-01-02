@@ -1,6 +1,6 @@
 name = "bench"
 version = "0.1.0"
-defaultTargets = ["empty", "binarytrees", "rbmap", "rbmap_shared", "deriv", "const_fold", "qsort", "array_shared", "nat_small", "nat_big", "uint64_loop", "nbody", "strings", "bytearray", "closures", "json"]
+defaultTargets = ["empty", "binarytrees", "rbmap", "rbmap_shared", "deriv", "const_fold", "qsort", "array_shared", "nat_small", "nat_big", "uint64_loop", "nbody", "strings", "bytearray", "closures", "json", "matmul", "loopstate", "hashmap", "sieve", "interp", "churn"]
 
 # Lean's own release settings: leanc -O3 -DNDEBUG.
 buildType = "release"
@@ -71,3 +71,31 @@ root = "Bench.Json"
 [[lean_exe]]
 name = "empty"
 root = "Bench.Empty"
+
+[[lean_exe]]
+name = "matmul"
+root = "Bench.Matmul"
+
+[[lean_exe]]
+name = "loopstate"
+root = "Bench.Loopstate"
+
+[[lean_exe]]
+name = "hashmap"
+root = "Bench.Hashmap"
+
+[[lean_exe]]
+name = "sieve"
+root = "Bench.Sieve"
+
+[[lean_exe]]
+name = "interp"
+root = "Bench.Interp"
+
+[[lean_exe]]
+name = "churn"
+root = "Bench.Churn"
+
+[[lean_exe]]
+name = "kept"
+root = "Bench.Kept"

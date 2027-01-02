@@ -530,6 +530,7 @@ def numberPrims : List (String × Prim) := [
   ("lean_uint32_to_nat", unary fun a => do mkNat (← u32 a).toNat),
   ("lean_uint32_to_uint64", unary fun a => do return .u64 (← u32 a).toUInt64),
   ("lean_uint64_dec_eq", binary fun a b => do return bool ((← u64 a) == (← u64 b))),
+  ("lean_uint64_mul", binary fun a b => do return .u64 ((← u64 a) * (← u64 b))),
   ("lean_uint64_add", binary fun a b => do return .u64 ((← u64 a) + (← u64 b))),
   ("lean_uint64_lor", binary fun a b => do return .u64 ((← u64 a) ||| (← u64 b))),
   ("lean_uint64_xor", binary fun a b => do return .u64 ((← u64 a) ^^^ (← u64 b))),
@@ -731,6 +732,18 @@ def stateCellPrims : List (String × Prim) := [
       spawnThread [.apply [.box 0], .resolve t] (some c)
       return some { ret := some (.ref t), consumed := [0] }
     | as => arity 2 as),
+  ("lean_task_pure", fun
+    | [v] => return some { ret := some (← alloc (.task (.done v))), consumed := [0] }
+    | as => arity 1 as),
+  -- What is waited for in a promise that was dropped never comes.
+  ("lean_option_get_or_block", fun
+    | [o] => do
+      let .ref _ := o | return none
+      let (_, objs, _) ← ctor o
+      let some v := objs[0]? | fail "not an option"
+      inc v
+      ret v
+    | as => arity 1 as),
   ("lean_io_as_task", fun
     | [act, _prio] => do
       let t ← newTask
@@ -990,6 +1003,15 @@ def systemPrims : List (String × Prim) := [
   ("lean_system_platform_nbits", unary fun _ => mkNat System.Platform.numBits),
   ("lean_system_platform_windows", unary fun _ => return bool System.Platform.isWindows),
   ("lean_ptr_addr", unary fun a => return .usize (ptrAddr a)),
+  ("lean_is_exclusive_obj", unary fun a => do
+    let .ref x := a | fail s!"{a.describe} is not an object"
+    return bool (← lift ((← heap).isExclusive x))),
+  ("lean_dbg_trace_if_shared", fun
+    | [s, a] => do
+      if let .ref x := a then
+        unless ← lift ((← heap).isExclusive x) do IO.eprintln s!"shared RC {← str s}"
+      return some { ret := some a, consumed := [1] }
+    | as => arity 2 as),
   ("lean_panic_fn_borrowed", fun
     | [dflt, msg] => do
       inc dflt

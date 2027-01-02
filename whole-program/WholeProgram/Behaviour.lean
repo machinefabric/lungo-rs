@@ -5,7 +5,8 @@ import WholeProgram.Machine
 
 `Agrees` says that two programs, started alike, compute the same: one ends where the other ends,
 with the same value; whatever the one has done to the outside at any time, the other has done at
-some time, in the same order; and one runs forever if the other does. `Simulation.agrees` draws
+some time, in the same order; and one runs forever if the other does. Nor does the second do more than
+the first. `Simulation.agrees` draws
 all of it from an agreement of single steps, which is what is proved of each transformation.
 -/
 
@@ -126,21 +127,38 @@ theorem StepsN.to_end {P : Program O A} {n s t} (h : StepsN E P n s t) : ∀ {m 
     | zero => rw [hu] at a; cases a
     | succ b g => rw [a] at b; cases b; obtain ⟨k, h, e⟩ := ih hu g; exact ⟨k, h, by omega⟩
 
+/-- Of two states of one run, the later comes from the earlier. -/
+theorem StepsN.later {P : Program O A} {m s t} (h : StepsN E P m s t) : ∀ {n u}, m ≤ n → StepsN E P n s u → Steps E P t u := by
+  induction h with
+  | zero => intro n u _ g; exact g.steps
+  | succ a _ ih =>
+    intro n u hn g
+    cases g with
+    | zero => omega
+    | succ b g => rw [a] at b; cases b; exact ih (Nat.le_of_succ_le_succ hn) g
+
 /-- What can be seen from outside of a state. -/
 def State.world : State O A W → Option W
   | .run _ _ _ _ w | .app _ _ _ w | .halt _ w => some w
   | .act (.done _ w) _ | .act (.call _ _ w _) _ => some w
 
+/-- The run from `s` never meets what has no meaning: where it stops, it has ended with a value. -/
+def Sound (E : Outside O A W) (P : Program O A) (s : State O A W) : Prop :=
+  ∀ t, Steps E P s t → step E P t = none → ∃ v w, t = .halt v w
+
 /-- **Two programs compute the same** from the states `s` and `s'`. `V` relates their results and
-`out` is what can be seen of the outside. -/
+`out` is what can be seen of the outside. The last two are said of a run of the first program that
+never meets what has no meaning. -/
 structure Agrees (E : Outside O A W) (P P' : Program O A) (V : Val O A → Val O A → Prop) {T : Type} (out : W → T)
     (s s' : State O A W) : Prop where
   ends : ∀ v w, Steps E P s (.halt v w) → ∃ v' w', Steps E P' s' (.halt v' w') ∧ V v v' ∧ out w = out w'
   seen : ∀ t, Steps E P s t → ∃ t', Steps E P' s' t' ∧ t.world.map out = t'.world.map out
   forever : Forever E P s → Forever E P' s'
-  /-- And the other way round, for a run that never meets what has no meaning. -/
-  back : (∀ t, Steps E P s t → step E P t = none → ∃ v w, t = .halt v w) →
-    ∀ v' w', Steps E P' s' (.halt v' w') → ∃ v w, Steps E P s (.halt v w) ∧ V v v' ∧ out w = out w'
+  back : Sound E P s → ∀ v' w', Steps E P' s' (.halt v' w') → ∃ v w, Steps E P s (.halt v w) ∧ V v v' ∧ out w = out w'
+  /-- The second program does no more than the first, also in a run that never ends: whatever it has
+  done, it comes to a state in which what it has done is what the first has done at some time. -/
+  noMore : Sound E P s → ∀ t', Steps E P' s' t' →
+    ∃ u u', Steps E P s u ∧ Steps E P' t' u' ∧ u.world.map out = u'.world.map out
 
 /-- An agreement of single steps. -/
 structure Simulation (E : Outside O A W) (P P' : Program O A) (V : Val O A → Val O A → Prop) {T : Type} (out : W → T)
@@ -173,20 +191,14 @@ theorem Simulation.agrees {P P' : Program O A} {V} {T : Type} {out : W → T} {I
     obtain ⟨t, ht⟩ := hf n
     obtain ⟨m, t', hm, ht', _⟩ := h.steps ht i
     exact ht'.cut hm
-  refine ⟨ends, ?_, forever, ?_⟩
-  · intro t ht
-    obtain ⟨n, hn⟩ := ht.count
-    obtain ⟨m, t', _, ht', j⟩ := h.steps hn i
-    exact ⟨t', ht'.steps, h.world j⟩
-  · intro safe v' w' hs'
-    obtain ⟨m, hm⟩ := hs'.count
+  -- A sound run goes on forever, or ends with a value.
+  have way (safe : Sound E P s) : Forever E P s ∨ ∃ v w, Steps E P s (.halt v w) := by
     by_cases hf : Forever E P s
-    · obtain ⟨t, ht⟩ := forever hf (m + 1)
-      obtain ⟨k, _, e⟩ := ht.to_end rfl hm
-      omega
-    · obtain ⟨n, hn⟩ := Classical.not_forall.mp hf
+    · exact .inl hf
+    · refine .inr ?_
+      obtain ⟨n, hn⟩ := Classical.not_forall.mp hf
       have : ∃ t, Steps E P s t ∧ LungoWorker.Whole.step E P t = none := by
-        clear ends forever hf hm hs'
+        clear ends forever hf
         induction n with
         | zero => exact absurd ⟨s, .zero⟩ hn
         | succ n ih =>
@@ -199,11 +211,38 @@ theorem Simulation.agrees {P P' : Program O A} {V} {T : Type} {out : W → T} {I
           · exact ih hp
       obtain ⟨t, ht, e⟩ := this
       obtain ⟨v, w, rfl⟩ := safe t ht e
-      obtain ⟨v₁, w₁, h₁, r, o⟩ := ends v w ht
+      exact ⟨v, w, ht⟩
+  refine ⟨ends, ?_, forever, ?_, ?_⟩
+  · intro t ht
+    obtain ⟨n, hn⟩ := ht.count
+    obtain ⟨m, t', _, ht', j⟩ := h.steps hn i
+    exact ⟨t', ht'.steps, h.world j⟩
+  · intro safe v' w' hs'
+    obtain ⟨m, hm⟩ := hs'.count
+    rcases way safe with hf | ⟨v, w, ht⟩
+    · obtain ⟨t, ht⟩ := forever hf (m + 1)
+      obtain ⟨k, _, e⟩ := ht.to_end rfl hm
+      omega
+    · obtain ⟨v₁, w₁, h₁, r, o⟩ := ends v w ht
       obtain ⟨m₁, h₁⟩ := h₁.count
       obtain ⟨k, h₂, _⟩ := h₁.to_end rfl hm
       cases h₂ with
       | zero => exact ⟨v, w, ht, r, o⟩
       | succ a _ => cases a
+  · intro safe t' ht'
+    obtain ⟨m, hm⟩ := ht'.count
+    rcases way safe with hf | ⟨v, w, ht⟩
+    · obtain ⟨u, hu⟩ := hf m
+      obtain ⟨n, u', hn, hu', j⟩ := h.steps hu i
+      exact ⟨u, u', hu.steps, hm.later hn hu', h.world j⟩
+    · obtain ⟨v₁, w₁, h₁, _, o⟩ := ends v w ht
+      obtain ⟨m₁, h₁⟩ := h₁.count
+      refine ⟨_, .halt v₁ w₁, ht, ?_, by simp [State.world, o]⟩
+      by_cases hle : m ≤ m₁
+      · exact hm.later hle h₁
+      · obtain ⟨k, h₂⟩ := (h₁.later (Nat.le_of_not_le hle) hm).count
+        cases h₂ with
+        | zero => exact .refl
+        | succ a _ => cases a
 
 end LungoWorker.Whole

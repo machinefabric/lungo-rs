@@ -1,5 +1,6 @@
 //! Differential conformance: every program runs through Lean's official native backend, through
-//! each of lungo's backends (Rust, and C on the runtime's C library), and through the reference
+//! each of lungo's backends (Rust, as one program and function by function, and C on the runtime's C
+//! library), and through the reference
 //! interpreter of Bridge IR's semantics (`lungo-rs/semantics`), and each must produce the same
 //! standard output, standard error, and exit status as the native build. All are built from the
 //! Lean release the runner was built for (`LUNGO_CONFORMANCE_RELEASE`, else the project's pin),
@@ -64,7 +65,7 @@ fn run_native(name: &str) -> Output {
     configure(&mut Command::new(&exe)).output().unwrap_or_else(|e| panic!("cannot run {}: {e}", exe.display()))
 }
 
-/// Runs the program `name` as compiled by lungo's `backend` (`rust` or `c`), or, for
+/// Runs the program `name` as compiled by lungo's `backend` (`rust`, `rust-by-function` or `c`), or, for
 /// `semantics`, its Bridge IR (as the build script wrote it) with the reference interpreter.
 fn run_lungo(backend: &str, name: &str) -> Output {
     let mut cmd = if backend == "semantics" {
@@ -122,6 +123,13 @@ fn backend_matches_the_native_lean_backend(backend: &str) {
 #[test]
 fn test0063_rust_backend_matches_the_native_lean_backend() {
     backend_matches_the_native_lean_backend("rust");
+}
+
+/// TEST0450: every program compiled function by function, without the whole-program stage, matches the
+/// native lean backend
+#[test]
+fn test0450_programs_compiled_by_function_match_the_native_lean_backend() {
+    backend_matches_the_native_lean_backend("rust-by-function");
 }
 
 /// TEST0064: c backend matches the native lean backend

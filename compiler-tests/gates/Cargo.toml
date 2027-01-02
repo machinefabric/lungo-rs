@@ -10,6 +10,8 @@ description = "Release-gate tests of the lungo build pipeline on small Lake proj
 path = "src/lib.rs"
 
 [dev-dependencies]
+lungo-bir.workspace = true
 lungo-build.workspace = true
 lungo-driver.workspace = true
+lungo-protocol.workspace = true
 serde_json.workspace = true

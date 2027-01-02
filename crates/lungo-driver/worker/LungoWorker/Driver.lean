@@ -7,6 +7,7 @@ import LungoWorker.BridgeIR
 import LungoWorker.LCNFAdapter
 import LungoWorker.Interface
 import LungoWorker.Assurance
+import LungoWorker.Whole
 
 /-!
 The worker driver: loads the project's compiled environment through Lean's own import
@@ -20,7 +21,7 @@ namespace LungoWorker.Driver
 open Lean LungoWorker.Cbor System
 
 /-- Version of this adapter; part of the worker identity. -/
-def adapterVersion : Nat := 4
+def adapterVersion : Nat := 5
 
 def toolchainCbor : Value :=
   obj [
@@ -212,6 +213,20 @@ def trust (ctx : Context) (idx : LCNFAdapter.IRIndex) (exports : Std.HashMap Str
     externs := (externs.qsort (· < ·)).toList.eraseDups.toArray
   }, cl.index)
 
+/-- The program that `used` reaches, compiled by the whole-program stage. Its functions have the names
+of the definitions they come from, each with the module of that definition. -/
+def wholeProgram (ctx : Context) (used : Array Name) : WorkerM (Std.HashMap Name (Lean.IR.Decl × Nat)) := do
+  -- Lean's compiler recurses over a function's bindings; its own library raises the limit to this.
+  let opts := ({} : Options).set `maxRecDepth 100000
+  let (decls, _) ← runCore ctx.env opts (Whole.compile used)
+  let mut out := {}
+  for d in decls do
+    let some modIdx := ctx.env.getModuleIdxFor? (Whole.definition d.name)
+      | fail .adapter s!"'{d.name}' comes from no module"
+    let d := Whole.unmarked d
+    out := out.insert d.name (d, modIdx.toNat)
+  return out
+
 def run (request : Protocol.Request) : WorkerM Value := do
   let some githash ← (IO.getEnv "LEAN_GITHASH" : IO _)
     | fail .project "lungo-worker must run inside the project's Lake environment (`lake env`)"
@@ -337,23 +352,49 @@ def run (request : Protocol.Request) : WorkerM Value := do
         initialized; lungo does not link that module (it is loaded only for its assurance records, or is \
         compile-time only), so nothing would initialize it: import the module from the program's modules"
       metadataOnly := metadataOnly.push { kind := .metadataOnlyDependency, declaration := some n, message }
+  let ((exports, exportErrors), _) ← runCore env opts (selectExports ctx closureNames)
+  unless exportErrors.isEmpty do throw { diagnostics := exportErrors }
+  -- What the program is made of: the functions as Lean compiled them, or as the whole-program stage
+  -- does, which starts from what is used from outside and keeps what that reaches. What an export rests
+  -- on is always asked of the functions as Lean compiled them (`written`), since a definition that the
+  -- stage merged into its callers is no function of the program any more.
+  let mut written := idx
+  let cl ← if request.wholeProgram then
+      let initializers := (Array.range modules.size).flatMap fun i => match linked[i]? with
+        | some phases => (LCNFAdapter.initializers env i phases).flatMap (·.decls)
+        | none => #[]
+      let operations := (records.operations.toArray.map (·.1)).filter closureNames.contains
+      let exporting := cl.decls.filterMap fun (d, _) => LCNFAdapter.exportedBy exportMap d
+      let used := exports ++ initializers ++ operations ++ exporting ++ helperNames ++ runtimeExports.map (·.2) ++
+        (if closureNames.contains `main then #[`main] else #[])
+      let whole ← wholeProgram ctx used
+      LCNFAdapter.closure { idx with whole } exportMap used
+    else pure cl
+  idx := cl.index
+  if request.wholeProgram then
+    -- A function of the stage and one Lean stored may not agree on how their values are passed. What
+    -- Lean stored is used only for the values of initializers, whose body is never run, and for
+    -- calling a function of the runtime with objects alone.
+    let stored (n : Name) := hasInitAttr env n || (n matches .str _ "_boxed" && isExtern env n.getPrefix)
+    for (d, _) in cl.decls do
+      if d matches .fdecl .. then
+        unless idx.whole.contains d.name || stored d.name do
+          fail .adapter s!"'{d.name}' is part of the program, and Lean keeps no typed form of it for the \
+            whole-program stage; `whole-program = false` compiles the program without the stage" (some d.name.toString)
   let declsCbor ← cl.decls.mapM fun (d, modIdx) =>
     liftExcept .adapter s!"cannot represent compiler declaration '{d.name}'"
       (LCNFAdapter.encodeDecl env exportMap d modIdx)
   -- Exports and their facades.
-  let ((exports, exportErrors), _) ← runCore env opts (selectExports ctx closureNames)
-  unless exportErrors.isEmpty do throw { diagnostics := exportErrors }
   let mut exportsCbor := #[]
   let mut facadeState : Interface.State := {}
   for n in exports do
     let some modIdx := env.getModuleIdxFor? n | fail .adapter s!"export '{n}' has no owning module"
-    let (m, idx') := LCNFAdapter.moduleDecls idx modIdx.toNat
+    let (d, _, idx') ← LCNFAdapter.find idx n
     idx := idx'
-    let some d := m[n]? | fail .adapter s!"export '{n}' has no compiler declaration"
     let ((sig, st), _) ← runCore env opts ((Interface.signature n d.params).run facadeState).run'
     facadeState := st
-    let (t, idx') ← trust ctx idx exportMap n
-    idx := idx'
+    let (t, written') ← trust ctx written exportMap n
+    written := written'
     let (source, _) ← runCore env opts (sourceRange ctx n)
     let (doc, _) ← runCore env opts (Interface.docString n)
     exportsCbor := exportsCbor.push (obj [

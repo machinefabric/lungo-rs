@@ -254,6 +254,12 @@ impl Builder {
         self
     }
 
+    /// Compiles the program as a whole (the default), or translates each function as Lean compiled it.
+    pub fn whole_program(mut self, whole: bool) -> Self {
+        self.lean = self.lean.whole_program(whole);
+        self
+    }
+
     pub fn embed_sources(mut self, embed: bool) -> Self {
         self.rust.embed_sources = embed;
         self
@@ -386,7 +392,7 @@ impl Builder {
                 if let Some(a) = analysis.get() {
                     return Ok(a);
                 }
-                let a = self.lean.analyze_in(ctx, env)?;
+                let a = self.lean_options().analyze_in(ctx, env)?;
                 Ok(analysis.get_or_init(|| a))
             })
         })
@@ -437,7 +443,14 @@ impl Builder {
 
     /// Builds the Lean project in `project` with Lake and runs the worker.
     pub fn analyze(&self, project: &Path, env: &Environment) -> Result<Analysis> {
-        self.lean.analyze(project, env)
+        self.lean_options().analyze(project, env)
+    }
+
+    /// The Lean options in effect. [`Mode::LeanOracle`] runs the code Lean itself compiled, so the
+    /// program it is linked by has to name what that code names.
+    fn lean_options(&self) -> LeanOptions {
+        let whole = self.lean.whole_program && self.rust.mode != Mode::LeanOracle;
+        self.lean.clone().whole_program(whole)
     }
 
     fn facade_namespace_for(&self, analysis: &Analysis) -> Result<String> {

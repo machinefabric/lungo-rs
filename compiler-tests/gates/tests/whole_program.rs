@@ -1,5 +1,9 @@
 //! The whole-program stage and its proof.
 
+use lungo_bir::{Block, Body, Declaration, Expr, IrType, Stmt, Terminator};
+use lungo_build::{Environment, configure};
+use lungo_protocol::Success;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -13,4 +17,118 @@ fn test0449_the_whole_program_stage_is_proved() {
     let out = Command::new("lake").arg("build").current_dir(root.join("whole-program")).output().unwrap();
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && !text.contains("sorry"), "{text}");
+}
+
+/// The `whole` fixture, compiled as a whole or function by function.
+fn compile(test: &str, whole: bool) -> Success {
+    let package = Path::new(env!("CARGO_TARGET_TMPDIR")).join("gates").join(format!("{test}-{whole}"));
+    if package.exists() {
+        lungo_driver::remove_tree(&package).unwrap();
+    }
+    let project = package.join("lean");
+    std::fs::create_dir_all(&project).unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/whole");
+    for file in ["lakefile.toml", "lake-manifest.json", "lean-toolchain", "Whole.lean"] {
+        std::fs::copy(fixture.join(file), project.join(file)).unwrap();
+    }
+    let env = Environment::native(package.clone(), package.join("out"), package.join("work"));
+    configure().whole_program(whole).analyze(&project, &env).unwrap().success
+}
+
+/// The functions of the `whole` fixture's program.
+fn program(test: &str, whole: bool) -> Vec<Declaration> {
+    compile(test, whole).bir.declarations
+}
+
+fn named<'a>(program: &'a [Declaration], name: &str) -> &'a Declaration {
+    program.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("{name} is not in the program"))
+}
+
+/// The functions that `d` calls or makes values of.
+fn calls(d: &Declaration) -> BTreeSet<&str> {
+    fn walk<'a>(b: &'a Block, out: &mut BTreeSet<&'a str>) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let { expr: Expr::Fap { function, .. } | Expr::Pap { function, .. }, .. } => {
+                    out.insert(function);
+                }
+                Stmt::Join { body, .. } => walk(body, out),
+                _ => {}
+            }
+        }
+        if let Terminator::Case { alts, .. } = &b.terminator {
+            alts.iter().for_each(|a| walk(a.body(), out));
+        }
+    }
+    let mut out = BTreeSet::new();
+    if let Body::Function { block } = &d.body {
+        walk(block, &mut out);
+    }
+    out
+}
+
+/// TEST0451: the whole-program stage passes a loop's object as its fields and puts a function in place of
+/// its call, and without the stage every function is as Lean compiled it
+#[test]
+fn test0451_a_loop_carries_the_fields_of_its_object() {
+    let whole = program("test0451", true);
+    let run = named(&whole, "Whole.run");
+    let form = calls(run).into_iter().find(|f| f.starts_with("Whole.loop")).expect("run calls the loop").to_owned();
+    let form = named(&whole, &form);
+    let numbers = form.params.iter().filter(|p| p.ty == IrType::Uint64).count();
+    assert_eq!(numbers, 2, "{}", form.name);
+    assert!(!calls(form).contains("Whole.step"), "{:?}", calls(form));
+
+    let lean = program("test0451", false);
+    assert!(calls(named(&lean, "Whole.run")).contains("Whole.loop"));
+    assert!(calls(named(&lean, "Whole.loop")).contains("Whole.step"));
+    assert!(lean.iter().all(|d| !d.name.contains("._w")), "the stage left a function in a program compiled without it");
+}
+
+/// TEST0452: what is used from outside keeps its name and parameters in the whole-program stage, and marked
+/// functions and constants stay apart
+#[test]
+fn test0452_exports_marked_functions_and_constants_stay() {
+    let (whole, lean) = (program("test0452", true), program("test0452", false));
+    for name in
+        ["Whole.step", "Whole.loop", "Whole.run", "Whole.apart", "Whole.again", "Whole.constant", "Whole.useAll"]
+    {
+        let types = |p: &[Declaration]| named(p, name).params.iter().map(|p| p.ty).collect::<Vec<_>>();
+        assert_eq!(types(&whole).len(), types(&lean).len(), "{name}");
+        assert_eq!(named(&whole, name).result.is_scalar(), named(&lean, name).result.is_scalar(), "{name}");
+    }
+    let used = calls(named(&whole, "Whole.useAll"));
+    for name in ["Whole.apart", "Whole.again", "Whole.constant"] {
+        assert!(used.contains(name), "{name} was put in place of its use: {used:?}");
+    }
+    assert!(named(&whole, "Whole.constant").params.is_empty());
+}
+
+/// TEST0453: a loop that hands back or stores an object it was given keeps it as it is: to pass its fields
+/// would make another object of it in every call
+#[test]
+fn test0453_an_object_that_others_keep_is_passed_whole() {
+    let whole = program("test0453", true);
+    for name in ["Whole.settle", "Whole.record"] {
+        let forms: Vec<_> = whole.iter().filter(|d| d.name.starts_with(name)).collect();
+        assert!(!forms.is_empty(), "{name}");
+        for d in forms {
+            let numbers = d.params.iter().filter(|p| p.ty == IrType::Uint64).count();
+            assert!(numbers <= 1, "{} takes the fields of its object", d.name);
+        }
+    }
+}
+
+/// TEST0454: what an export rests on is told of the program as it is written, so a definition that the
+/// whole-program stage merged into its caller is still named, and refused where the policy says so
+#[test]
+fn test0454_merged_definitions_are_still_named_in_the_trust_report() {
+    let facts = |whole| {
+        let exports = compile("test0454", whole).interface.exports;
+        exports.into_iter().find(|e| e.name == "Whole.rests").expect("exported").trust
+    };
+    let whole = facts(true);
+    assert_eq!(whole.unsafe_dependencies, ["Whole.fastImpl"]);
+    assert!(whole.extern_dependencies.iter().any(|e| e == "whole_outside"), "{:?}", whole.extern_dependencies);
+    assert_eq!(whole, facts(false));
 }

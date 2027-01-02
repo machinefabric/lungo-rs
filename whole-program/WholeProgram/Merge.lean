@@ -12,41 +12,41 @@ namespace LungoWorker.Whole
 variable {O A W : Type}
 
 /-- Where a piece of code of the program has gone. -/
-inductive Place where
+inductive Place (O A : Type) where
   /-- It stands where it stood, and its calls may have functions merged into them. -/
   | outer
-  /-- It was merged into a caller, which goes on at join point 2. -/
-  | body
+  /-- It was merged into a caller. -/
+  | body (out : Out O A)
   /-- It is a local function in a merged body. -/
   | inner
 
 namespace Place
 
-def var : Place → Nat → Nat
+def var : Place O A → Nat → Nat
   | outer, x => 2 * x
   | _, x => 2 * x + 1
 
-def label : Place → Nat → Nat
+def label : Place O A → Nat → Nat
   | outer, j => 3 * j
   | _, j => 3 * j + 1
 
-def code (can : Lean.Name → Option (Decl O A)) : Place → Code O A → Code O A
+def code (can : Lean.Name → Option (Decl O A)) : Place O A → Code O A → Code O A
   | outer, c => c.merge can
-  | body, c => c.place (some 2)
-  | inner, c => c.place none
+  | body out, c => c.place out
+  | inner, c => c.place .back
 
 /-- Where its local functions are. -/
-def fn : Place → Place
+def fn : Place O A → Place O A
   | outer => outer
   | _ => inner
 
-theorem var_inj (m : Place) {x y} (h : m.var x = m.var y) : x = y := by
+theorem var_inj (m : Place O A) {x y} (h : m.var x = m.var y) : x = y := by
   cases m <;> simp only [var] at h <;> omega
 
-theorem label_inj (m : Place) {x y} (h : m.label x = m.label y) : x = y := by
+theorem label_inj (m : Place O A) {x y} (h : m.label x = m.label y) : x = y := by
   cases m <;> simp only [label] at h <;> omega
 
-@[simp] theorem fn_var (m : Place) : m.fn.var = m.var := by cases m <;> rfl
+@[simp] theorem fn_var (m : Place O A) : m.fn.var = m.var := by cases m <;> rfl
 
 end Place
 
@@ -59,43 +59,43 @@ inductive Same : Val O A → Val O A → Prop where
   | obj {o vs vs'} : Each Same vs vs' → Same (.obj o vs) (.obj o vs')
   | ctor {c vs vs'} : Each Same vs vs' → Same (.ctor c vs) (.ctor c vs')
   | pap {f vs vs'} : Each Same vs vs' → Same (.pap f vs) (.pap f vs')
-  | clo {m : Place} {ρ ρ' : Env O A} {ps b vs vs'} (g : Nat → Val O A) (hm : m.fn = m)
+  | clo {m : Place O A} {ρ ρ' : Env O A} {ps b vs vs'} (g : Nat → Val O A) (hm : m.fn = m)
       (bound : ∀ x v, ρ x = some v → ρ' (m.var x) = some (g x)) (same : ∀ x v, ρ x = some v → Same v (g x)) :
       Each Same vs vs' → Same (.clo ρ ps b vs) (.clo ρ' (ps.map m.var) (m.code can b) vs')
 
 /-- Environments that say the same of every variable the program has bound. -/
-def SameEnv (m : Place) (ρ ρ' : Env O A) : Prop :=
+def SameEnv (m : Place O A) (ρ ρ' : Env O A) : Prop :=
   ∀ x v, ρ x = some v → ∃ v', ρ' (m.var x) = some v' ∧ Same can v v'
 
-def SameJoins (m : Place) (θ θ' : Joins O A) : Prop :=
+def SameJoins (m : Place O A) (θ θ' : Joins O A) : Prop :=
   ∀ j ps b, θ j = some (ps, b) → θ' (m.label j) = some (Params.map m.var ps, m.code can b)
 
 variable (R : W → W → Prop)
 
 /-- The caller of a merged function goes on in the same environment. -/
-structure Caller (y : Nat) (k : Code O A) (ρ : Env O A) (θ : Joins O A) (ρ' : Env O A) (θ' : Joins O A) : Prop where
+structure Caller (out : Out O A) (y : Nat) (k : Code O A) (ρ : Env O A) (θ : Joins O A) (ρ' : Env O A) (θ' : Joins O A) : Prop where
   env : SameEnv can .outer ρ ρ'
   joins : SameJoins can .outer θ θ'
-  back : ∃ a, θ' 2 = some ([(2 * y, a)], k.merge can)
+  back : (out = .jump ∧ ∃ a, θ' 2 = some ([(2 * y, a)], k.merge can)) ∨ ∃ a, out = .goOn (2 * y) a (k.merge can)
 
 inductive SameStack : List (Frame O A W) → List (Frame O A W) → Prop where
   | nil : SameStack [] []
-  | bind {m : Place} {x k ρ ρ' θ θ' S S'} (hm : m ≠ .body) : SameEnv can m ρ ρ' → SameJoins can m θ θ' → SameStack S S' →
+  | bind {m : Place O A} {x k ρ ρ' θ θ' S S'} (hm : ∀ out, m ≠ .body out) : SameEnv can m ρ ρ' → SameJoins can m θ θ' → SameStack S S' →
       SameStack (.bind x k ρ θ :: S) (.bind (m.var x) (m.code can k) ρ' θ' :: S')
-  | merged {x k ρ ρ' θ θ' y l σ τ S S'} : SameEnv can .body ρ ρ' → SameJoins can .body θ θ' → Caller can y l σ τ ρ' θ' →
-      SameStack S S' → SameStack (.bind x k ρ θ :: .bind y l σ τ :: S) (.bind (2 * x + 1) (k.place (some 2)) ρ' θ' :: S')
+  | merged {out x k ρ ρ' θ θ' y l σ τ S S'} : SameEnv can (.body out) ρ ρ' → SameJoins can (.body out) θ θ' → Caller can out y l σ τ ρ' θ' →
+      SameStack S S' → SameStack (.bind x k ρ θ :: .bind y l σ τ :: S) (.bind (2 * x + 1) (k.place out) ρ' θ' :: S')
   | args {vs vs' S S'} : Each (Same can) vs vs' → SameStack S S' → SameStack (.args vs :: S) (.args vs' :: S')
   | outside {k k' S S'} : (∀ v v' w w', Same can v v' → R w w' → SameAct (Same can) R (k v w) (k' v' w')) → SameStack S S' →
       SameStack (.outside k :: S) (.outside k' :: S')
 
 /-- The stacks of code at the place `m`: that of a merged body has its caller on top. -/
-def StackAt (m : Place) (ρ' : Env O A) (θ' : Joins O A) (S S' : List (Frame O A W)) : Prop :=
+def StackAt (m : Place O A) (ρ' : Env O A) (θ' : Joins O A) (S S' : List (Frame O A W)) : Prop :=
   match m with
-  | .body => ∃ y k ρ θ S₀, S = .bind y k ρ θ :: S₀ ∧ Caller can y k ρ θ ρ' θ' ∧ SameStack can R S₀ S'
+  | .body out => ∃ y k ρ θ S₀, S = .bind y k ρ θ :: S₀ ∧ Caller can out y k ρ θ ρ' θ' ∧ SameStack can R S₀ S'
   | _ => SameStack can R S S'
 
 inductive SameState : State O A W → State O A W → Prop where
-  | run {m : Place} {c ρ ρ' θ θ' S S' w w'} : SameEnv can m ρ ρ' → SameJoins can m θ θ' → StackAt can R m ρ' θ' S S' → R w w' →
+  | run {m : Place O A} {c ρ ρ' θ θ' S S' w w'} : SameEnv can m ρ ρ' → SameJoins can m θ θ' → StackAt can R m ρ' θ' S S' → R w w' →
       SameState (.run c ρ θ S w) (.run (m.code can c) ρ' θ' S' w')
   | app {f f' vs vs' S S' w w'} : Same can f f' → Each (Same can) vs vs' → SameStack can R S S' → R w w' →
       SameState (.app f vs S w) (.app f' vs' S' w')
@@ -109,13 +109,13 @@ end
 section
 variable {can : Lean.Name → Option (Decl O A)} {R : W → W → Prop}
 
-theorem SameEnv.empty {m : Place} {ρ' : Env O A} : SameEnv can m (fun _ => none) ρ' := by
+theorem SameEnv.empty {m : Place O A} {ρ' : Env O A} : SameEnv can m (fun _ => none) ρ' := by
   intro x v h; cases h
 
-theorem SameJoins.empty {m : Place} {θ' : Joins O A} : SameJoins can m (fun _ => none) θ' := by
+theorem SameJoins.empty {m : Place O A} {θ' : Joins O A} : SameJoins can m (fun _ => none) θ' := by
   intro x ps b h; cases h
 
-theorem SameEnv.set {m : Place} {ρ ρ' : Env O A} (h : SameEnv can m ρ ρ') {x v v'} (hv : Same can v v') :
+theorem SameEnv.set {m : Place O A} {ρ ρ' : Env O A} (h : SameEnv can m ρ ρ') {x v v'} (hv : Same can v v') :
     SameEnv can m (set ρ x v) (set ρ' (m.var x) v') := by
   intro y u hu
   unfold Whole.set at hu ⊢
@@ -125,7 +125,7 @@ theorem SameEnv.set {m : Place} {ρ ρ' : Env O A} (h : SameEnv can m ρ ρ') {x
     have : ¬ m.var y = m.var x := fun h => e (m.var_inj h)
     simpa [this] using h y u hu
 
-theorem SameEnv.binds {m : Place} {ps : Params A} : ∀ {ρ ρ' : Env O A} {vs vs'}, SameEnv can m ρ ρ' → Each (Same can) vs vs' →
+theorem SameEnv.binds {m : Place O A} {ps : Params A} : ∀ {ρ ρ' : Env O A} {vs vs'}, SameEnv can m ρ ρ' → Each (Same can) vs vs' →
     SameEnv can m (binds ρ ps vs) (binds ρ' (ps.map m.var) vs') := by
   induction ps with
   | nil => intro ρ ρ' vs vs' h _; exact h
@@ -135,7 +135,7 @@ theorem SameEnv.binds {m : Place} {ps : Params A} : ∀ {ρ ρ' : Env O A} {vs v
     | nil => exact h
     | cons a hv => exact ih (h.set a) hv
 
-theorem SameJoins.set {m : Place} {θ θ' : Joins O A} (h : SameJoins can m θ θ') {j ps b} :
+theorem SameJoins.set {m : Place O A} {θ θ' : Joins O A} (h : SameJoins can m θ θ') {j ps b} :
     SameJoins can m (set θ j (ps, b)) (set θ' (m.label j) (Params.map m.var ps, m.code can b)) := by
   intro i qs c hi
   unfold Whole.set at hi ⊢
@@ -145,13 +145,13 @@ theorem SameJoins.set {m : Place} {θ θ' : Joins O A} (h : SameJoins can m θ �
     have : ¬ m.label i = m.label j := fun h => e (m.label_inj h)
     simpa [this] using h i qs c hi
 
-theorem Arg.val_same {m : Place} {ρ ρ' : Env O A} (h : SameEnv can m ρ ρ') {a : Arg} {v} (ha : a.val ρ = some v) :
+theorem Arg.val_same {m : Place O A} {ρ ρ' : Env O A} (h : SameEnv can m ρ ρ') {a : Arg} {v} (ha : a.val ρ = some v) :
     ∃ v', (a.map m.var).val ρ' = some v' ∧ Same can v v' := by
   cases a with
   | erased => cases ha; exact ⟨_, rfl, .erased⟩
   | var x => exact h x v ha
 
-theorem vals_same {m : Place} {ρ ρ' : Env O A} (h : SameEnv can m ρ ρ') {as : List Arg} : ∀ {vs}, vals ρ as = some vs →
+theorem vals_same {m : Place O A} {ρ ρ' : Env O A} (h : SameEnv can m ρ ρ') {as : List Arg} : ∀ {vs}, vals ρ as = some vs →
     ∃ vs', vals ρ' (as.map (·.map m.var)) = some vs' ∧ Each (Same can) vs vs' := by
   induction as with
   | nil => intro vs hv; cases hv; exact ⟨_, rfl, .nil⟩
@@ -187,9 +187,9 @@ theorem give_same {v v' : Val O A} {S S' : List (Frame O A W)} {w w'} (hv : Same
   | nil => exact .halt hv hw
   | @bind m x k ρ ρ' θ θ' S S' hm hρ hθ hS =>
     refine .run (m := m) (hρ.set hv) hθ ?_ hw
-    cases m <;> first | exact hS | exact absurd rfl hm
-  | @merged x k ρ ρ' θ θ' y l σ τ S S' hρ hθ hc hS =>
-    refine .run (m := .body) (hρ.set hv) hθ ⟨y, l, σ, τ, S, rfl, ?_, hS⟩ hw
+    cases m <;> first | exact hS | exact absurd rfl (hm _)
+  | @merged out x k ρ ρ' θ θ' y l σ τ S S' hρ hθ hc hS =>
+    refine .run (m := .body out) (hρ.set hv) hθ ⟨y, l, σ, τ, S, rfl, ?_, hS⟩ hw
     refine ⟨?_, hc.joins, hc.back⟩
     intro z u hz
     obtain ⟨u', h, s⟩ := hc.env z u hz
@@ -199,12 +199,12 @@ theorem give_same {v v' : Val O A} {S S' : List (Frame O A W)} {w w'} (hv : Same
   | args h hS => exact .app hv h hS hw
   | outside h hS => exact .act (h _ _ _ _ hv hw) hS
 
-theorem enter_same {m : Place} (hm : m ≠ .body) {short short' : Val O A} {ρ ρ' : Env O A} {ps b vs vs'} {S S' : List (Frame O A W)} {w w'}
+theorem enter_same {m : Place O A} (hm : ∀ out, m ≠ .body out) {short short' : Val O A} {ρ ρ' : Env O A} {ps b vs vs'} {S S' : List (Frame O A W)} {w w'}
     (hs : Same can short short') (hρ : SameEnv can m ρ ρ') (hv : Each (Same can) vs vs') (hS : SameStack can R S S') (hw : R w w') :
     SameState can R (enter short ρ ps b vs S w) (enter short' ρ' (ps.map m.var) (m.code can b) vs' S' w') := by
   have hl := hv.length
   have at_ : ∀ {ρ' θ'} {S S' : List (Frame O A W)}, SameStack can R S S' → StackAt can R m ρ' θ' S S' := by
-    intro _ _ _ _ h; cases m <;> first | exact h | exact absurd rfl hm
+    intro _ _ _ _ h; cases m <;> first | exact h | exact absurd rfl (hm _)
   unfold enter
   rw [← hl, Params.length_map]
   split
@@ -236,7 +236,7 @@ theorem call_same (hE : E.Respects (Same can) R) {f vs vs'} {S S' : List (Frame 
 
 /-! ## The stack of code at a place -/
 
-theorem StackAt.env {m : Place} {ρ' : Env O A} {θ'} {S S' : List (Frame O A W)} (h : StackAt can R m ρ' θ' S S') {x v} :
+theorem StackAt.env {m : Place O A} {ρ' : Env O A} {θ'} {S S' : List (Frame O A W)} (h : StackAt can R m ρ' θ' S S') {x v} :
     StackAt can R m (Whole.set ρ' (m.var x) v) θ' S S' := by
   cases m with
   | outer => exact h
@@ -250,7 +250,7 @@ theorem StackAt.env {m : Place} {ρ' : Env O A} {θ'} {S S' : List (Frame O A W)
     have : ¬ 2 * z = 2 * x + 1 := by omega
     simpa [Whole.set, Place.var, this] using h
 
-theorem StackAt.binds {m : Place} {θ'} {S S' : List (Frame O A W)} {ps : Params A} : ∀ {ρ' : Env O A} {vs}, StackAt can R m ρ' θ' S S' →
+theorem StackAt.binds {m : Place O A} {θ'} {S S' : List (Frame O A W)} {ps : Params A} : ∀ {ρ' : Env O A} {vs}, StackAt can R m ρ' θ' S S' →
     StackAt can R m (Whole.binds ρ' (ps.map m.var) vs) θ' S S' := by
   induction ps with
   | nil => intro ρ' vs h; exact h
@@ -258,7 +258,7 @@ theorem StackAt.binds {m : Place} {θ'} {S S' : List (Frame O A W)} {ps : Params
     | nil => exact h
     | cons v vs => exact ih h.env
 
-theorem StackAt.join {m : Place} {ρ' : Env O A} {θ'} {S S' : List (Frame O A W)} (h : StackAt can R m ρ' θ' S S') {j b} :
+theorem StackAt.join {m : Place O A} {ρ' : Env O A} {θ'} {S S' : List (Frame O A W)} (h : StackAt can R m ρ' θ' S S') {j b} :
     StackAt can R m ρ' (Whole.set θ' (m.label j) b) S S' := by
   cases m with
   | outer => exact h
@@ -269,11 +269,12 @@ theorem StackAt.join {m : Place} {ρ' : Env O A} {θ'} {S S' : List (Frame O A W
     · intro i ps c hi
       have : ¬ 3 * i = 3 * j + 1 := by omega
       simpa [Whole.set, Place.label, this] using hc.joins i ps c hi
-    · obtain ⟨a, h⟩ := hc.back
-      have : ¬ 2 = 3 * j + 1 := by omega
-      exact ⟨a, by simpa [Whole.set, Place.label, this] using h⟩
+    · rcases hc.back with ⟨e, a, h⟩ | h
+      · have : ¬ 2 = 3 * j + 1 := by omega
+        exact .inl ⟨e, a, by simpa [Whole.set, Place.label, this] using h⟩
+      · exact .inr h
 
-theorem StackAt.push {m : Place} {ρ ρ' : Env O A} {θ θ'} {S S' : List (Frame O A W)} (h : StackAt can R m ρ' θ' S S') {x k}
+theorem StackAt.push {m : Place O A} {ρ ρ' : Env O A} {θ θ'} {S S' : List (Frame O A W)} (h : StackAt can R m ρ' θ' S S') {x k}
     (hρ : SameEnv can m ρ ρ') (hθ : SameJoins can m θ θ') :
     SameStack can R (.bind x k ρ θ :: S) (.bind (m.var x) (m.code can k) ρ' θ' :: S') := by
   cases m with
@@ -286,16 +287,17 @@ theorem StackAt.push {m : Place} {ρ ρ' : Env O A} {θ θ'} {S S' : List (Frame
 
 /-! ## The arguments of a merged function -/
 
-theorem copies_run {ps : Params A} {c : Code O A} {ρ : Env O A} {θ'} {S' : List (Frame O A W)} {w'} :
+theorem copies_run {out : Out O A} {ps : Params A} {c : Code O A} {ρ : Env O A} {θ'} {S' : List (Frame O A W)} {w'} :
     ∀ {as : List Arg} {vs} {σ ρ' : Env O A}, vals ρ as = some vs → ps.length = as.length → SameEnv can .outer ρ ρ' →
-      SameEnv can .body σ ρ' →
+      SameEnv can (.body out) σ ρ' →
       ∃ ρ'', Steps E (merged can P) (.run (copies ps (as.map (·.map (2 * ·))) c) ρ' θ' S' w') (.run c ρ'' θ' S' w') ∧
-        SameEnv can .outer ρ ρ'' ∧ SameEnv can .body (Whole.binds σ ps vs) ρ'' := by
+        (0 < ps.length → Runs E (merged can P) (.run (copies ps (as.map (·.map (2 * ·))) c) ρ' θ' S' w') (.run c ρ'' θ' S' w')) ∧
+        SameEnv can .outer ρ ρ'' ∧ SameEnv can (.body out) (Whole.binds σ ps vs) ρ'' := by
   induction ps with
   | nil =>
     intro as vs σ ρ' hv hl hρ hσ
     cases as with
-    | nil => cases hv; exact ⟨ρ', .refl, hρ, hσ⟩
+    | nil => cases hv; exact ⟨ρ', .refl, by simp, hρ, hσ⟩
     | cons a as => simp at hl
   | cons p ps ih =>
     intro as vs σ ρ' hv hl hρ hσ
@@ -312,18 +314,20 @@ theorem copies_run {ps : Params A} {c : Code O A} {ρ : Env O A} {θ'} {S' : Lis
           obtain ⟨v', h, s⟩ := hρ z v hz
           have : ¬ 2 * z = 2 * p.1 + 1 := by omega
           exact ⟨v', by simpa [Whole.set, Place.var, this] using h, s⟩
-        have hσ₁ : SameEnv can .body (Whole.set σ p.1 u) (Whole.set ρ' (2 * p.1 + 1) u') := hσ.set (m := .body) su
-        obtain ⟨ρ'', hs, h₁, h₂⟩ := ih hus (by simpa using hl) hρ₁ hσ₁
-        refine ⟨ρ'', .head ?_ hs, h₁, h₂⟩
-        have hu' : (a.map (2 * ·)).val ρ' = some u' := hu'
-        show step E _ (.run (.bind (2 * p.1 + 1) p.2 (.copy (a.map (2 * ·))) _) ρ' θ' S' w') = _
-        simp [step, hu']
+        have hσ₁ : SameEnv can (.body out) (Whole.set σ p.1 u) (Whole.set ρ' (2 * p.1 + 1) u') := hσ.set (m := .body out) su
+        obtain ⟨ρ'', hs, _, h₁, h₂⟩ := ih hus (by simpa using hl) hρ₁ hσ₁
+        have first : step E (merged can P) (.run (copies (p :: ps) ((a :: as).map (·.map (2 * ·))) c) ρ' θ' S' w') =
+            some (.run (copies ps (as.map (·.map (2 * ·))) c) (Whole.set ρ' (2 * p.1 + 1) u') θ' S' w') := by
+          have hu' : (a.map (2 * ·)).val ρ' = some u' := hu'
+          show step E _ (.run (.bind (2 * p.1 + 1) p.2 (.copy (a.map (2 * ·))) _) ρ' θ' S' w') = _
+          simp [step, hu']
+        exact ⟨ρ'', .head first hs, fun _ => ⟨_, first, hs⟩, h₁, h₂⟩
       · cases hv
 
 /-! ## One step -/
 
 /-- The step of a binding whose call, if it is one, stays a call. -/
-theorem bind_step (hE : E.Respects (Same can) R) {m : Place} {x a r k} {ρ ρ' : Env O A} {θ θ'} {S S' : List (Frame O A W)} {w w' t}
+theorem bind_step (hE : E.Respects (Same can) R) {m : Place O A} {x a r k} {ρ ρ' : Env O A} {θ θ'} {S S' : List (Frame O A W)} {w w' t}
     (hρ : SameEnv can m ρ ρ') (hθ : SameJoins can m θ θ') (hS : StackAt can R m ρ' θ' S S') (hw : R w w')
     (hs : step E P (.run (.bind x a r k) ρ θ S w) = some t) :
     ∃ t', step E (merged can P) (.run (.bind (m.var x) a (r.map m.var) (m.code can k)) ρ' θ' S' w') = some t' ∧
@@ -407,7 +411,7 @@ theorem merge_step (hcan : ∀ f d, can f = some d → P f = some d) (hE : E.Res
     | @clo m ρ ρ' ps b us us' g hm bound same hu =>
       cases hs
       have hρ : SameEnv can m ρ ρ' := fun x v h => ⟨g x, bound x v h, same x v h⟩
-      have hb : m ≠ .body := by intro e; subst e; cases hm
+      have hb : ∀ out, m ≠ .body out := by intro out e; subst e; cases hm
       exact ⟨_, .one rfl, enter_same hb (.clo g hm bound same (hu.append hv)) hρ (hu.append hv) hS hw⟩
   | @run m c ρ ρ' θ θ' S S' w w' hρ hθ hS hw =>
     cases c with
@@ -418,7 +422,7 @@ theorem merge_step (hcan : ∀ f d, can f = some d → P f = some d) (hE : E.Res
         obtain ⟨t', h, s⟩ := bind_step hE hρ hθ hS hw hs
         exact ⟨t', .one h, s⟩
       cases m with
-      | body => exact same rfl
+      | body out => exact same rfl
       | inner => exact same rfl
       | outer =>
         cases r with
@@ -434,17 +438,22 @@ theorem merge_step (hcan : ∀ f d, can f = some d → P f = some d) (hE : E.Res
               · next vs hv =>
                 cases hs
                 have hlen := vals_length hv
-                obtain ⟨ρ'', hr, h₁, h₂⟩ := copies_run (E := E) (P := P) (can := can) (c := d.body.place (some 2)) (S' := S') (w' := w')
-                  (θ' := Whole.set θ' 2 ([(2 * x, a)], k.merge can)) hv hl hρ (SameEnv.empty (m := .body))
-                refine ⟨_, ⟨_, rfl, hr⟩, ?_⟩
                 have : call E P f vs (.bind x k ρ θ :: S) w =
                     .run d.body (Whole.binds (fun _ => none) d.params vs) (fun _ => none) (.bind x k ρ θ :: S) w := by
                   simp [call, hcan f d hd, enter, hlen, hl]
                 rw [this]
-                refine .run (m := .body) h₂ .empty ⟨x, k, ρ, θ, S, rfl, ⟨h₁, ?_, ⟨a, by simp [Whole.set]⟩⟩, hS⟩ hw
-                intro i ps c hi
-                have : ¬ 3 * i = 2 := by omega
-                simpa [Whole.set, Place.label, this] using hθ i ps c hi
+                split
+                · next hn =>
+                  obtain ⟨ρ'', _, hr, h₁, h₂⟩ := copies_run (E := E) (P := P) (can := can) (out := .goOn (2 * x) a (k.merge can))
+                    (c := d.body.place (.goOn (2 * x) a (k.merge can))) (S' := S') (w' := w') (θ' := θ') hv hl hρ .empty
+                  exact ⟨_, hr hn.2, .run (m := .body _) h₂ .empty ⟨x, k, ρ, θ, S, rfl, ⟨h₁, hθ, .inr ⟨a, rfl⟩⟩, hS⟩ hw⟩
+                · obtain ⟨ρ'', hr, _, h₁, h₂⟩ := copies_run (E := E) (P := P) (can := can) (out := .jump) (c := d.body.place .jump)
+                    (S' := S') (w' := w') (θ' := Whole.set θ' 2 ([(2 * x, a)], k.merge can)) hv hl hρ .empty
+                  refine ⟨_, ⟨_, rfl, hr⟩, ?_⟩
+                  refine .run (m := .body .jump) h₂ .empty ⟨x, k, ρ, θ, S, rfl, ⟨h₁, ?_, .inl ⟨rfl, a, by simp [Whole.set]⟩⟩, hS⟩ hw
+                  intro i ps c hi
+                  have : ¬ 3 * i = 2 := by omega
+                  simpa [Whole.set, Place.label, this] using hθ i ps c hi
             · exact same rfl
           · exact same rfl
         | _ => exact same rfl
@@ -517,13 +526,15 @@ theorem merge_step (hcan : ∀ f d, can f = some d → P f = some d) (hE : E.Res
         | inner =>
           have hv' : ρ' (2 * x + 1) = some v' := hv'
           exact ⟨_, .one (t := give v' S' w') (by simp [step, Place.code, Code.place, hv']), give_same sv hS hw⟩
-        | body =>
+        | body out =>
           obtain ⟨y, k, σ, τ, S₀, e, hc, hS⟩ := hS
           subst e
-          obtain ⟨a, hb⟩ := hc.back
-          have hv' : ρ' (2 * x + 1) = some v' := hv'
-          refine ⟨_, .one (by simp [step, Place.code, Code.place, hb, vals, Arg.val, hv']; rfl), ?_⟩
-          exact .run (m := .outer) (hc.env.set sv) hc.joins hS hw
+          have hx : ρ' (2 * x + 1) = some v' := hv'
+          rcases hc.back with ⟨rfl, a, hb⟩ | ⟨a, rfl⟩
+          · refine ⟨_, .one (by simp [step, Place.code, Code.place, hb, vals, Arg.val, hx]; rfl), ?_⟩
+            exact .run (m := .outer) (hc.env.set sv) hc.joins hS hw
+          · refine ⟨.run (k.merge can) (Whole.set ρ' (2 * y) v') θ' S' w', .one (by simp [step, Place.code, Code.place, Arg.val, hx]), ?_⟩
+            exact .run (m := .outer) (hc.env.set sv) hc.joins hS hw
     | stop => cases hs
 
 /-! ## Whole runs -/

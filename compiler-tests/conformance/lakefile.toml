@@ -62,6 +62,10 @@ name = "boxed"
 root = "Conformance.Boxed"
 
 [[lean_exe]]
+name = "whole"
+root = "Conformance.Whole"
+
+[[lean_exe]]
 name = "process"
 root = "Conformance.Process"
 
