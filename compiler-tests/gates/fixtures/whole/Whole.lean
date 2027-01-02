@@ -76,6 +76,19 @@ def ins : Tree → Nat → Bool → Tree
 
 end Tree
 
+inductive Refusal where
+  | empty | late | closed | denied | busy | broken
+  | tooLong (n : Nat)
+  | unknown (name : String)
+  | twice (name : String) (n : Nat)
+  | both (a b : Nat)
+  | other (why : String)
+  deriving DecidableEq
+
+/-- From ten constructors on, Lean derives a comparison that first compares which constructors the two are,
+and then has no branch for two different ones. -/
+def isEmpty (r : Refusal) : Bool := r = .empty
+
 @[noinline] def apart (n : Nat) : Nat := n + 1
 @[never_extract] def again (n : Nat) : Nat := n + 2
 def constant : Nat := (List.range 10).foldl (· + ·) 0

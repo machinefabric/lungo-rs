@@ -172,7 +172,12 @@ partial def toLean (type : Expr) (ρ : Scope) (c : MonoCode) : LCNF.CompilerM (L
     let (alts, rest) ← alternatives x a.inductiveType true c
     let alts ← match rest with
       | some k => pure (alts.push (.default (← toLean type ρ k)))
-      | none => pure alts
+      | none => do
+        -- A constructor that cannot occur here has no alternative. Lean's compiler still looks for one,
+        -- in code that is never run, and takes an unreachable one as the promise that it cannot.
+        let some (.inductInfo i) := (← getEnv).find? a.inductiveType | throwError "`{a.inductiveType}` is no inductive type"
+        let all := i.ctors.all fun c => alts.any fun | .alt c' .. => c == c' | _ => false
+        pure (if all then alts else alts.push (.default (.unreach type)))
     return .cases (.mk a.inductiveType type y alts)
   | .jump j as =>
     let some j := ρ.joins[j]? | throwError "join point {j} is jumped to where nothing defines it"

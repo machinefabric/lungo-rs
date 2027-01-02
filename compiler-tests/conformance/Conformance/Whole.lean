@@ -173,6 +173,25 @@ def addresses : IO Unit := do
   let xs := (List.range 5).map (· + small)
   IO.println s!"addresses {looking xs (xs.map (· + 1))} {withPtrEq xs xs (fun _ => xs == xs) (by intro; simp)}"
 
+/-! ## Comparisons of values whose type has many constructors, which have branches that cannot be reached. -/
+
+inductive Refusal where
+  | empty | late | closed | denied | busy | broken
+  | tooLong (n : Nat)
+  | unknown (name : String)
+  | twice (name : String) (n : Nat)
+  | both (a b : Nat)
+  | other (why : String)
+  deriving DecidableEq, Repr, Inhabited
+
+def refusals : List Refusal := [.empty, .late, .tooLong small, .tooLong 7, .unknown "x", .unknown "", .twice "x" 1,
+  .twice "x" 2, .both 1 2, .both 2 1, .other "x", .broken]
+
+def refused : IO Unit := do
+  let same := refusals.map fun r => (refusals.filter (· = r)).length
+  let known := refusals.map fun r => (decide (r = .empty), r == .unknown "x", decide (Refusal.tooLong r.ctorIdx = .both 1 2))
+  IO.println s!"refusals {same} {known} {repr (refusals.getLast!)}"
+
 def main : IO Unit := do
   constants
   effects
@@ -181,3 +200,4 @@ def main : IO Unit := do
   deep
   tasks
   addresses
+  refused

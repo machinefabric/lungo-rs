@@ -157,3 +157,12 @@ fn test0455_objects_are_still_changed_in_place() {
     let (whole, lean) = (places(true), places(false));
     assert!(lean > 0 && whole >= lean, "{whole} places with the stage, {lean} without it");
 }
+
+/// TEST0456: a derived comparison merged where one side is known, whose branches for other constructors can
+/// not be reached, is compiled
+#[test]
+fn test0456_branches_that_cannot_be_reached_are_kept_as_such() {
+    let whole = program("test0456", true);
+    let used = calls(named(&whole, "Whole.isEmpty"));
+    assert!(!used.iter().any(|f| f.contains("instDecidableEqRefusal")), "the comparison was not merged: {used:?}");
+}
