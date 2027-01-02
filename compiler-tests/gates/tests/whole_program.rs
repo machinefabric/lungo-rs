@@ -129,6 +129,7 @@ fn test0454_merged_definitions_are_still_named_in_the_trust_report() {
     };
     let whole = facts(true);
     assert_eq!(whole.unsafe_dependencies, ["Whole.fastImpl"]);
+    assert_eq!(whole.partial_dependencies, ["Whole.halve"]);
     assert!(whole.extern_dependencies.iter().any(|e| e == "whole_outside"), "{:?}", whole.extern_dependencies);
     assert_eq!(whole, facts(false));
 }

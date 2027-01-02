@@ -203,7 +203,9 @@ def trust (ctx : Context) (idx : LCNFAdapter.IRIndex) (exports : Std.HashMap Str
     if let some o := LCNFAdapter.origin ctx.env d.name then
       if let some ci := ctx.env.find? o then
         if ci.isUnsafe && (o == n || !fromToolchain) then unsafeDeps := unsafeDeps.insert o
-        if ci.isPartial && (o == n || !fromToolchain) then partialDeps := partialDeps.insert o
+        -- Lean declares a `partial` definition as an opaque constant, and marks the definition it compiles.
+        let compiled := (ctx.env.find? (Compiler.mkUnsafeRecName o)).any (·.isPartial)
+        if (ci.isPartial || compiled) && (o == n || !fromToolchain) then partialDeps := partialDeps.insert o
   let sortNames (s : NameSet) := s.toArray.qsort fun a b => BridgeIR.nameString a < BridgeIR.nameString b
   return ({
     axioms := axioms.filter (· != ``sorryAx) |>.qsort fun a b => BridgeIR.nameString a < BridgeIR.nameString b

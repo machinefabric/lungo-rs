@@ -38,9 +38,10 @@ def useAll (n : Nat) : Nat := apart n * again 5 + constant
 
 unsafe def fastImpl (n : Nat) : Nat := n * 2
 @[implemented_by fastImpl] def fast (n : Nat) : Nat := n + n
+partial def halve (n : Nat) : Nat := if n % 2 == 0 && n != 0 then halve (n / 2) else n
 @[extern "whole_outside"] opaque outside (n : UInt64) : UInt64
 
-/-- Rests on an `unsafe` and an external definition, each small enough to be merged. -/
-def rests (n : Nat) : Nat := fast n + (outside n.toUInt64).toNat
+/-- Rests on an `unsafe`, a `partial` and an external definition, each small enough to be merged. -/
+def rests (n : Nat) : Nat := fast n + halve n + (outside n.toUInt64).toNat
 
 end Whole
