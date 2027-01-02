@@ -2,7 +2,9 @@
 //! and error codes.
 
 pub mod assurance;
+pub mod closures;
 pub mod codes;
+pub mod constants;
 pub mod exports;
 pub mod externs;
 pub mod fingerprint;

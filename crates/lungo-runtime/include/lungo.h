@@ -272,6 +272,50 @@ LUNGO_INLINE uint64_t lungo_lazy_bits_get(lungo_lazy_bits *cell, uint64_t (*init
     return LUNGO_LIKELY(LUNGO_LOAD_ACQUIRE_U32(&cell->ready) != 0) ? cell->bits : lungo_lazy_bits_force(cell, init);
 }
 
+/* Constants laid out in the program: persistent objects, with their size in the eight bytes before
+   them. LUNGO_STATIC_STRING defines the string of `n` bytes, the NUL included, with `chars`
+   characters, LUNGO_STATIC_CLOSURE a function as a value, and LUNGO_STATIC_UINT32 a number where an
+   object is expected. LUNGO_STATIC_OBJ is the value of any of them. */
+typedef struct lungo_string_object {
+    lungo_object header;
+    size_t size;
+    size_t capacity;
+    size_t length;
+} lungo_string_object;
+
+#define LUNGO_STATIC_STRING(name, n, chars, text)                                                \
+    static const struct {                                                                        \
+        uint64_t size;                                                                           \
+        lungo_string_object object;                                                              \
+        uint8_t bytes[n];                                                                        \
+    } name = {sizeof(lungo_string_object) + (n), {{0, 0, 0, 249}, n, n, chars}, text}
+#define LUNGO_STATIC_CLOSURE(name, function, params)                                             \
+    static const struct {                                                                        \
+        uint64_t size;                                                                           \
+        struct {                                                                                 \
+            lungo_object header;                                                                 \
+            void *fun;                                                                           \
+            uint16_t arity;                                                                      \
+            uint16_t num_fixed;                                                                  \
+        } object;                                                                                \
+    } name = {sizeof(lungo_closure_object), {{0, 0, 0, 245}, (void *)(function), params, 0}}
+#define LUNGO_STATIC_UINT32(name, number)                                                        \
+    static const struct {                                                                        \
+        uint64_t size;                                                                           \
+        struct {                                                                                 \
+            lungo_object header;                                                                 \
+            uint32_t value;                                                                      \
+        } object;                                                                                \
+    } name = {sizeof(lungo_object) + 4, {{0, 0, 0, 0}, number}}
+#define LUNGO_STATIC_OBJ(name) ((lungo_obj)(uintptr_t)&(name).object)
+
+/* A number laid out with LUNGO_STATIC_UINT32: a scalar if a pointer has room for it. */
+#if UINTPTR_MAX == 0xffffffffu
+#define LUNGO_STATIC_UINT32_OBJ(name) LUNGO_STATIC_OBJ(name)
+#else
+#define LUNGO_STATIC_UINT32_OBJ(name) lungo_box((name).object.value)
+#endif
+
 /* Scalars are stored in the 64-bit cells of constants and initialization cells as their bits;
    integers are converted, floating-point values keep their representation. */
 LUNGO_INLINE uint64_t lungo_bits_of_double(double v) {

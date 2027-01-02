@@ -10,9 +10,12 @@
 //!   `goto _start` does;
 //! * reference counting, constructor layout, boxing, and closure operations call the runtime
 //!   primitives with the same names as `lean.h`;
-//! * nullary declarations are lazily initialized persistent constants.
+//! * nullary declarations are persistent constants, laid out in the program where their value is
+//!   known and evaluated on first use otherwise.
 
 use super::syntax::{byte_string, string, word_offset};
+use crate::core::closures::{check_closure, takes_arg_array};
+use crate::core::constants::{Laid, laid_out};
 use crate::core::externs::{ExternPlan, Implementation};
 use crate::core::names::mangle;
 use crate::core::writer::Writer;
@@ -41,12 +44,6 @@ pub fn rust_type(ty: IrType) -> &'static str {
 /// in Lean's C emitter.
 pub fn rust_params(params: &[Param]) -> Vec<&Param> {
     params.iter().filter(|p| p.ty != IrType::Void).collect()
-}
-
-/// Whether the declaration takes its arguments as an array, as Lean's boxed variants of
-/// functions with more than 16 parameters do.
-pub fn takes_arg_array(decl: &Declaration) -> bool {
-    decl.params.len() > 16 && decl.name.ends_with("._boxed")
 }
 
 pub struct Emitter<'a> {
@@ -147,6 +144,42 @@ impl<'a> Emitter<'a> {
 
     fn constant(&self, w: &mut Writer, decl: &'a Declaration, m: &str, block: &'a Block) -> Result<(), CodegenError> {
         let t = rust_type(decl.result);
+        if let Some(laid) = laid_out(block) {
+            let value = match laid {
+                Laid::Number(n) => format!("{n}{t}"),
+                Laid::Scalar(n) => format!("{RT}::lean_box({n})"),
+                Laid::Uint32(n) => {
+                    w.line(format!("static C_{m}: {RT}::StaticUint32 = {RT}::StaticUint32::new({n});"));
+                    format!("C_{m}.get()")
+                }
+                Laid::Text(s) => {
+                    let bytes = [s.as_bytes(), b"\0"].concat();
+                    w.line(format!(
+                        "static C_{m}: {RT}::StaticString<{}> = {RT}::StaticString::new({}, {});",
+                        bytes.len(),
+                        byte_string(&bytes),
+                        s.chars().count()
+                    ));
+                    format!("C_{m}.get()")
+                }
+                Laid::Function(function) => {
+                    let callee = self.decl(function)?;
+                    check_closure(decl, callee)?;
+                    w.line(format!(
+                        "static C_{m}: {RT}::StaticClosure = {RT}::StaticClosure::new({} as *const (), {});",
+                        mangle(function),
+                        callee.params.len()
+                    ));
+                    format!("C_{m}.get()")
+                }
+            };
+            w.line("#[inline(always)]");
+            w.open(format!("pub(crate) unsafe fn {m}() -> {t} {{"));
+            w.line(value);
+            w.close("}");
+            w.line("");
+            return Ok(());
+        }
         if decl.result.is_scalar() {
             w.line(format!("static C_{m}: {RT}::LazyScalar<{t}> = {RT}::LazyScalar::new();"));
         } else {
@@ -256,12 +289,15 @@ struct FnCtx<'e, 'a> {
     /// Parameters of each join point in scope.
     joins: HashMap<u32, &'a [Param]>,
     vars: HashMap<u32, IrType>,
+    /// The number of object fields of each variable whose constructor is known, in the alternatives
+    /// of a case on it.
+    fields: HashMap<u32, u32>,
 }
 
 impl<'e, 'a> FnCtx<'e, 'a> {
     fn new(e: &'e Emitter<'a>, decl: &'a Declaration, tail: bool) -> Self {
         let vars = decl.params.iter().map(|p| (p.var, p.ty)).collect();
-        FnCtx { e, decl, tail, joins: HashMap::new(), vars }
+        FnCtx { e, decl, tail, joins: HashMap::new(), vars, fields: HashMap::new() }
     }
 
     fn arg(&self, a: &Arg) -> String {
@@ -329,8 +365,13 @@ impl<'e, 'a> FnCtx<'e, 'a> {
                         return Err(CodegenError::adapter(&self.decl.name, "decrement by more than one"));
                     }
                     if !persistent {
-                        let f = if *checked { "lean_dec" } else { "lean_dec_ref" };
-                        w.line(format!("{RT}::{f}(x_{var});"));
+                        match self.fields.get(var) {
+                            Some(n) => w.line(format!("{RT}::lean_dec_ref_known(x_{var}, {n});")),
+                            None => {
+                                let f = if *checked { "lean_dec" } else { "lean_dec_ref" };
+                                w.line(format!("{RT}::{f}(x_{var});"));
+                            }
+                        }
                     }
                 }
                 Stmt::Del { var } => w.line(format!("{RT}::lean_del_object(x_{var});")),
@@ -409,20 +450,7 @@ impl<'e, 'a> FnCtx<'e, 'a> {
             }
             Expr::Pap { function, args } => {
                 let callee = self.e.decl(function)?;
-                if callee.params.len() > 16 && !takes_arg_array(callee) {
-                    return Err(CodegenError::adapter(
-                        &self.decl.name,
-                        format!(
-                            "closure over {function}, which has more than 16 parameters but is not a boxed variant"
-                        ),
-                    ));
-                }
-                if callee.params.iter().any(|p| p.ty == IrType::Void || p.ty.is_scalar()) {
-                    return Err(CodegenError::adapter(
-                        &self.decl.name,
-                        format!("closure over {function}, whose parameters are not all boxed"),
-                    ));
-                }
+                check_closure(self.decl, callee)?;
                 w.line(format!(
                     "let {x}: Obj = {RT}::lean_alloc_closure({} as *const (), {}, {});",
                     mangle(function),
@@ -537,9 +565,15 @@ impl<'e, 'a> FnCtx<'e, 'a> {
                         _ => "_".to_owned(),
                     };
                     w.open(format!("{pattern} => {{"));
-                    let saved_vars = self.vars.clone();
+                    let saved = (self.vars.clone(), self.fields.clone());
+                    if let Alt::Ctor { info, .. } = alt
+                        && !var_ty.is_scalar()
+                        && !info.is_scalar()
+                    {
+                        self.fields.insert(*var, info.size);
+                    }
                     self.block(w, alt.body())?;
-                    self.vars = saved_vars;
+                    (self.vars, self.fields) = saved;
                     w.close("}");
                 }
                 w.close("}");
@@ -570,4 +604,49 @@ fn scalar_accessor(ty: IrType, op: &str) -> Result<String, CodegenError> {
         }
     };
     Ok(format!("lean_ctor_{op}_{kind}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// TEST0438: in the alternative of a constructor its object is freed with that constructor's
+    /// fields, and elsewhere as any object
+    #[test]
+    fn test0438_an_object_is_freed_with_the_fields_of_its_constructor() {
+        let ctor = |tag, size| CtorInfo { name: format!("c{tag}"), tag, size, usize: 1, ssize: 0 };
+        let free = || Block {
+            stmts: vec![Stmt::Dec { var: 1, count: 1, checked: true, persistent: false }],
+            terminator: Terminator::Ret { arg: Arg::Erased },
+        };
+        let case = |alts| Terminator::Case { type_name: "T".into(), var: 1, var_ty: IrType::Tobject, alts };
+        let inner = Block { stmts: vec![], terminator: case(vec![Alt::Default { body: free() }]) };
+        let block = Block {
+            stmts: vec![],
+            terminator: case(vec![
+                Alt::Ctor { info: ctor(0, 2), body: free() },
+                Alt::Ctor { info: ctor(1, 0), body: free() },
+                Alt::Ctor { info: CtorInfo { usize: 0, ..ctor(2, 0) }, body: free() },
+                Alt::Default { body: free() },
+            ]),
+        };
+        let emit = |block| {
+            let param = Param { var: 1, ty: IrType::Tobject, borrow: false };
+            let (name, module, result) = ("f".to_owned(), "M".to_owned(), IrType::Tagged);
+            let decl =
+                Declaration { name, module, origin: None, params: vec![param], result, body: Body::Function { block } };
+            let (externs, sources) = (ExternPlan::default(), SourceIndex::new(&[], ""));
+            let e =
+                Emitter { decls: HashMap::new(), externs: &externs, sources: &sources, init_values: HashMap::new() };
+            let mut w = Writer::new();
+            e.declaration(&mut w, &decl).expect("a valid declaration");
+            let text = w.finish();
+            text.lines().filter(|l| l.contains("lean_dec")).map(|l| l.trim().to_owned()).collect::<Vec<_>>()
+        };
+        // The second has a scalar field only, the third is a scalar itself.
+        let known = |n| format!("rt::lean_dec_ref_known(x_1, {n});");
+        let any = "rt::lean_dec(x_1);".to_owned();
+        assert_eq!(emit(block), [known(2), known(0), any.clone(), any.clone()]);
+        assert_eq!(emit(inner), [any]);
+    }
 }

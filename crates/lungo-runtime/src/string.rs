@@ -99,12 +99,17 @@ pub fn push_unicode_scalar(out: &mut Vec<u8>, code: u32) {
 }
 
 /// Decodes the scalar value at `i` of `s` (`lean_string_utf8_get_core`).
+#[inline]
 fn utf8_get_core(s: &[u8], i: usize) -> Option<u32> {
+    let c = s[i] as u32;
+    if c & 0x80 == 0 { Some(c) } else { utf8_get_wide(s, i) }
+}
+
+/// [`utf8_get_core`] where the byte at `i` is not ASCII.
+#[inline(never)]
+fn utf8_get_wide(s: &[u8], i: usize) -> Option<u32> {
     let size = s.len();
     let c = s[i] as u32;
-    if c & 0x80 == 0 {
-        return Some(c);
-    }
     if (c & 0xe0) == 0xc0 && i + 1 < size {
         let c1 = s[i + 1] as u32;
         let r = ((c & 0x1f) << 6) | (c1 & 0x3f);
@@ -295,25 +300,42 @@ unsafe fn slice_bytes<'a>(slice: Obj) -> &'a [u8] {
     }
 }
 
+/// `String.push` of any character to any string.
+#[inline(never)]
+unsafe fn string_push(s: Obj, c: u32) -> Obj {
+    unsafe {
+        let sz = lean_string_size(s);
+        let len = lean_string_len(s);
+        let r = if !lean_is_exclusive(s) {
+            copy_string_nonlinear(s, mk_capacity(sz + 5))
+        } else {
+            string_ensure_capacity(s, 5)
+        };
+        let (bytes, consumed) = encode_unicode_scalar(c);
+        let data = lean_string_cstr(r);
+        // All 4 bytes, a move of one word: there is room for 5, and the zero below ends them.
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.add(sz - 1), bytes.len());
+        *data.add(sz + consumed - 1) = 0;
+        lean_string_set_size_len(r, sz + consumed, len + 1);
+        r
+    }
+}
+
 pub mod externs {
     use super::*;
 
     crate::lean_externs! {
         fn lean_string_push(s: obj, c: u32) -> obj {
             let sz = lean_string_size(s);
-            let len = lean_string_len(s);
-            let r = if !lean_is_exclusive(s) {
-                copy_string_nonlinear(s, mk_capacity(sz + 5))
-            } else {
-                string_ensure_capacity(s, 5)
-            };
-            let (bytes, consumed) = encode_unicode_scalar(c);
-            let data = lean_string_cstr(r);
-            // All 4 bytes, a move of one word: there is room for 5, and the zero below ends them.
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.add(sz - 1), bytes.len());
-            *data.add(sz + consumed - 1) = 0;
-            lean_string_set_size_len(r, sz + consumed, len + 1);
-            r
+            // An ASCII character for which there is room.
+            if c < 0x80 && lean_is_exclusive(s) && sz < lean_string_capacity(s) {
+                let end = lean_string_cstr(s).add(sz - 1);
+                *end = c as u8;
+                *end.add(1) = 0;
+                lean_string_set_size_len(s, sz + 1, lean_string_len(s) + 1);
+                return s;
+            }
+            string_push(s, c)
         }
 
         fn lean_string_append(s1: obj, s2: b_obj) -> obj {

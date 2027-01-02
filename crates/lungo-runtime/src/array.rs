@@ -50,11 +50,8 @@ pub unsafe fn lean_copy_expand_array(a: Obj, expand: bool) -> Obj {
             std::ptr::copy_nonoverlapping(src, dst, sz);
             lean_free_object(a);
         } else {
-            for i in 0..sz {
-                let v = *src.add(i);
-                lean_inc(v);
-                *dst.add(i) = v;
-            }
+            std::ptr::copy_nonoverlapping(src, dst, sz);
+            for_each_object(src, sz, |v| lean_inc_ref(v));
             lean_dec(a);
         }
         r
@@ -63,6 +60,8 @@ pub unsafe fn lean_copy_expand_array(a: Obj, expand: bool) -> Obj {
 
 /// `lean_copy_expand_array_nonlinear`: the copy made because `a` is shared, which a linearity
 /// mark says must not happen (see `should_abort_on_nonlinearity`).
+#[cold]
+#[inline(never)]
 pub unsafe fn lean_copy_expand_array_nonlinear(a: Obj, expand: bool) -> Obj {
     unsafe {
         if lean_is_marked_linear_core(a) && should_abort_on_nonlinearity() {
@@ -138,8 +137,13 @@ pub unsafe fn array_elements<'a>(a: Obj) -> &'a [Obj] {
 // Scalar arrays
 // ---------------------------------------------------------------------------------------------
 
+// What changes a scalar array is taken into the program's code as long as it can be changed in
+// place. Copying it is a function of its own, never inlined, so that the rest stays small.
+
 /// `lean_copy_sarray`: copies `a` (consumed) into a scalar array of capacity `cap`, keeping its
 /// linearity mark.
+#[cold]
+#[inline(never)]
 unsafe fn copy_sarray(a: Obj, cap: usize) -> Obj {
     unsafe {
         let esz = lean_sarray_elem_size(a);
@@ -156,6 +160,8 @@ unsafe fn copy_sarray(a: Obj, cap: usize) -> Obj {
 }
 
 /// `lean_copy_sarray_nonlinear`: the copy made because `a` is shared.
+#[cold]
+#[inline(never)]
 unsafe fn copy_sarray_nonlinear(a: Obj, cap: usize) -> Obj {
     unsafe {
         if lean_is_marked_linear_core(a) && should_abort_on_nonlinearity() {
@@ -165,21 +171,25 @@ unsafe fn copy_sarray_nonlinear(a: Obj, cap: usize) -> Obj {
     }
 }
 
+#[inline]
 unsafe fn sarray_ensure_exclusive(a: Obj) -> Obj {
     unsafe { if lean_is_exclusive(a) { a } else { copy_sarray_nonlinear(a, lean_sarray_capacity(a)) } }
 }
 
 /// `lean_sarray_ensure_capacity`: copies `a` unless it can hold `min_cap` elements; the copy has
 /// exactly `min_cap` capacity when `exact`, twice that otherwise.
+#[inline]
 unsafe fn sarray_ensure_capacity(a: Obj, min_cap: usize, exact: bool) -> Obj {
+    unsafe { if min_cap <= lean_sarray_capacity(a) { a } else { grow_sarray(a, min_cap, exact) } }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn grow_sarray(a: Obj, min_cap: usize, exact: bool) -> Obj {
     unsafe {
-        if min_cap <= lean_sarray_capacity(a) {
-            a
-        } else {
-            let cap =
-                if exact { min_cap } else { min_cap.checked_mul(2).unwrap_or_else(|| lean_internal_panic_overflow()) };
-            if lean_is_exclusive(a) { copy_sarray(a, cap) } else { copy_sarray_nonlinear(a, cap) }
-        }
+        let cap =
+            if exact { min_cap } else { min_cap.checked_mul(2).unwrap_or_else(|| lean_internal_panic_overflow()) };
+        if lean_is_exclusive(a) { copy_sarray(a, cap) } else { copy_sarray_nonlinear(a, cap) }
     }
 }
 
@@ -223,6 +233,7 @@ unsafe fn float_ptr(a: Obj) -> *mut f64 {
     unsafe { lean_sarray_cptr(a) as *mut f64 }
 }
 
+#[inline]
 unsafe fn byte_array_uset(a: Obj, i: usize, v: u8) -> Obj {
     unsafe {
         let r = sarray_ensure_exclusive(a);
@@ -231,6 +242,7 @@ unsafe fn byte_array_uset(a: Obj, i: usize, v: u8) -> Obj {
     }
 }
 
+#[inline]
 unsafe fn float_array_uset(a: Obj, i: usize, v: f64) -> Obj {
     unsafe {
         let r = sarray_ensure_exclusive(a);
@@ -653,6 +665,78 @@ mod tests {
             let c = lean_array_set(b, lean_box(4), lean_box(77));
             assert_eq!(b, c);
             lean_dec(c);
+        }
+    }
+
+    /// TEST0433: copying and freeing an array counts every object in it once, wherever it stands
+    /// among numbers
+    #[test]
+    fn test0433_copying_and_freeing_an_array_counts_every_object_once() {
+        unsafe {
+            let o = lean_mk_string("held");
+            for size in [1, 2, 63, 64, 65, 127, 128, 129, 200] {
+                let places = [vec![], vec![0], vec![size - 1], vec![size / 2], (0..size).collect::<Vec<_>>()];
+                // And each place alone, around the ends of the blocks looked at together.
+                let single = (0..size).filter(|i| (62..67).contains(i) || (126..130).contains(i)).map(|i| vec![i]);
+                for at in places.into_iter().chain(single) {
+                    let what = format!("{size} values, objects at {at:?}");
+                    let count = at.len() as i32;
+                    let value = |i| if at.contains(&i) { o } else { lean_box(i) };
+                    at.iter().for_each(|_| lean_inc(o));
+                    let a = array_from_vec((0..size).map(value).collect());
+                    lean_inc(a);
+                    // Changing the shared array copies it; the value put in is a number.
+                    let b = lean_array_push(a, lean_box(7));
+                    assert_ne!(a, b, "{what}");
+                    assert_eq!(get_rc(o), 1 + 2 * count, "{what}: in both arrays");
+                    for i in 0..size {
+                        assert_eq!(lean_array_get_core(b, i), value(i), "{what}: place {i}");
+                    }
+                    lean_dec(a);
+                    assert_eq!(get_rc(o), 1 + count, "{what}: in the copy");
+                    lean_dec(b);
+                    assert_eq!(get_rc(o), 1, "{what}: in none");
+                }
+            }
+            lean_dec(o);
+        }
+    }
+
+    /// TEST0434: byte and float arrays grow, change in place, and leave a shared one as it was
+    #[test]
+    fn test0434_scalar_arrays_grow_and_copy_on_write() {
+        unsafe {
+            let (mut bytes, mut floats) = (lean_alloc_sarray(1, 0, 0), lean_alloc_sarray(8, 0, 0));
+            for i in 0..300usize {
+                bytes = lean_byte_array_push(bytes, i as u8);
+                floats = lean_float_array_push(floats, i as f64);
+                let want: Vec<u8> = (0..=i).map(|i| i as u8).collect();
+                assert_eq!(byte_array_bytes(bytes), want);
+                assert!((0..=i).map(|i| i as f64).eq(float_array_values(floats)), "{i}");
+
+                // In place while nothing else holds it, at the first and the last place.
+                for at in [0, i] {
+                    assert_eq!(lean_byte_array_set(bytes, lean_box(at), want[at] ^ 0xff), bytes);
+                    assert_eq!(lean_byte_array_set(bytes, lean_box(at), want[at]), bytes);
+                    assert_eq!(lean_float_array_set(floats, lean_box(at), at as f64), floats);
+                }
+                // Beyond the end nothing changes.
+                assert_eq!(lean_byte_array_set(bytes, lean_box(i + 1), 9), bytes);
+                assert_eq!(byte_array_bytes(bytes), want);
+
+                // A shared one is copied, whether or not there is room in it.
+                lean_inc(bytes);
+                let other = lean_byte_array_push(bytes, 1);
+                assert_ne!(other, bytes);
+                assert_eq!((byte_array_bytes(bytes), byte_array_bytes(other).last()), (&want[..], Some(&1)));
+                lean_dec(other);
+                lean_inc(floats);
+                let other = lean_float_array_set(floats, lean_box(i), -1.0);
+                assert_eq!((float_array_values(floats)[i], float_array_values(other)[i]), (i as f64, -1.0));
+                lean_dec(other);
+            }
+            lean_dec(bytes);
+            lean_dec(floats);
         }
     }
 

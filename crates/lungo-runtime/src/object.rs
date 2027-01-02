@@ -58,6 +58,14 @@ pub struct Object {
     tag: u8,
 }
 
+impl Object {
+    /// The header of an object laid out in the program itself: persistent, and with its size before
+    /// it, as a large object has it.
+    pub(crate) const fn persistent(tag: u8) -> Object {
+        Object { rc: AtomicI32::new(0), cs_sz: 0, other: 0, tag }
+    }
+}
+
 /// A Lean value: a pointer to a heap object, or a tagged scalar when the low bit is set.
 #[repr(transparent)]
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -98,7 +106,7 @@ impl Obj {
     }
 
     #[inline(always)]
-    pub fn from_raw(p: *mut Object) -> Obj {
+    pub const fn from_raw(p: *mut Object) -> Obj {
         Obj(p)
     }
 }
@@ -108,7 +116,7 @@ impl Obj {
 // ---------------------------------------------------------------------------------------------
 
 #[inline(always)]
-pub fn lean_box(n: usize) -> Obj {
+pub const fn lean_box(n: usize) -> Obj {
     Obj(ptr::without_provenance_mut((n << 1) | 1))
 }
 
@@ -201,7 +209,7 @@ pub unsafe fn lean_is_shared(o: Obj) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 /// Bytes before a large object that record its size.
-const PREFIX: usize = 8;
+pub(crate) const PREFIX: usize = 8;
 const ALIGN: usize = 8;
 
 /// Allocates an object of `sz` bytes with the header of one that its caller alone owns.
@@ -404,7 +412,7 @@ pub unsafe fn lean_dec(o: Obj) {
     }
 }
 
-/// Frees `o`, which is exclusive, after releasing the first `objs` object fields.
+/// [`lean_dec_ref`] for a constructor object that is known to have `objs` object fields.
 #[inline]
 pub unsafe fn lean_dec_ref_known(o: Obj, objs: u32) {
     unsafe {
@@ -412,7 +420,7 @@ pub unsafe fn lean_dec_ref_known(o: Obj, objs: u32) {
             for i in 0..objs {
                 lean_dec(lean_ctor_get(o, i));
             }
-            lean_free_object(o);
+            dealloc_object(o);
         } else {
             lean_dec_ref(o);
         }
@@ -507,6 +515,24 @@ unsafe fn dec_into(o: Obj, todo: &mut ToFree) {
     }
 }
 
+/// Calls `f` with each of the `n` values at `values` that is an object.
+///
+/// Numbers often fill a whole array, so the values are looked at 64 at a time first: the processor
+/// does that many at once in a few steps.
+#[inline(always)]
+pub(crate) unsafe fn for_each_object(values: *const Obj, n: usize, mut f: impl FnMut(Obj)) {
+    let values = unsafe { std::slice::from_raw_parts(values, n) };
+    for some in values.chunks(64) {
+        if some.iter().fold(1, |all, v| all & v.addr()) & 1 == 0 {
+            for v in some {
+                if !v.is_scalar() {
+                    f(*v);
+                }
+            }
+        }
+    }
+}
+
 /// Deletes `o`, whose reference count reached zero, queueing children that also reach zero.
 /// Deletion is iterative so that long chains of objects do not exhaust the stack. Returns the bytes
 /// the caller has yet to pass to [`heap::count_freed`].
@@ -534,9 +560,7 @@ unsafe fn del_core(o: Obj, todo: &mut ToFree) -> usize {
             LEAN_ARRAY => {
                 let n = lean_array_size(o);
                 let data = lean_array_cptr(o);
-                for i in 0..n {
-                    dec_into(*data.add(i), todo);
-                }
+                for_each_object(data, n, |v| dec_into(v, todo));
                 dealloc_uncounted(o)
             }
             LEAN_SCALAR_ARRAY | LEAN_STRING => dealloc_uncounted(o),
@@ -774,6 +798,13 @@ pub struct ClosureObject {
     objs: [Obj; 0],
 }
 
+impl ClosureObject {
+    /// A persistent closure that fixes no argument.
+    pub(crate) const fn persistent(fun: *const (), arity: u16) -> ClosureObject {
+        ClosureObject { header: Object::persistent(LEAN_CLOSURE), fun, arity, num_fixed: 0, objs: [] }
+    }
+}
+
 #[inline(always)]
 pub unsafe fn lean_closure_fun(o: Obj) -> *const () {
     unsafe { (*(o.0 as *mut ClosureObject)).fun }
@@ -977,6 +1008,13 @@ pub struct StringObject {
     /// Length in Unicode scalar values.
     length: usize,
     data: [u8; 0],
+}
+
+impl StringObject {
+    /// A persistent string of `size` bytes with its NUL, which follow it in memory.
+    pub(crate) const fn persistent(size: usize, length: usize) -> StringObject {
+        StringObject { header: Object::persistent(LEAN_STRING), size, capacity: size, length, data: [] }
+    }
 }
 
 #[inline]

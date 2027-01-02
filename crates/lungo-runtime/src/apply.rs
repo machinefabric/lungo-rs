@@ -165,9 +165,88 @@ pub unsafe fn lean_apply_n(f: Obj, args: &[Obj]) -> Obj {
     }
 }
 
+/// Whether the closure `f` lacks exactly `n` arguments.
+#[inline(always)]
+unsafe fn lacks(f: Obj, n: u32) -> bool {
+    unsafe { !f.is_scalar() && lean_closure_arity(f) == lean_closure_num_fixed(f) + n }
+}
+
+/// The function of the closure `f`, consumed, and its `N` fixed arguments, owned.
+#[inline(always)]
+unsafe fn open<const N: usize>(f: Obj) -> (*const (), [Obj; N]) {
+    unsafe {
+        let fun = lean_closure_fun(f);
+        let fixed = std::array::from_fn(|i| *lean_closure_arg_cptr(f).add(i));
+        if lean_is_exclusive(f) {
+            lean_free_object(f);
+        } else {
+            fixed.iter().for_each(|v| lean_inc(*v));
+            lean_dec_ref(f);
+        }
+        (fun, fixed)
+    }
+}
+
+// Most calls of a closure give one or two arguments, the last it lacks, and few are fixed. They
+// need neither a list of the arguments nor a choice among all arities.
+
+/// Applies the closure `f` to `a`, consuming both.
+#[inline]
+pub unsafe fn lean_apply_1(f: Obj, a: Obj) -> Obj {
+    unsafe {
+        if lacks(f, 1) {
+            match lean_closure_num_fixed(f) {
+                0 => {
+                    let (fun, []) = open(f);
+                    return std::mem::transmute::<*const (), Fn1>(fun)(a);
+                }
+                1 => {
+                    let (fun, [x]) = open(f);
+                    return std::mem::transmute::<*const (), Fn2>(fun)(x, a);
+                }
+                2 => {
+                    let (fun, [x, y]) = open(f);
+                    return std::mem::transmute::<*const (), Fn3>(fun)(x, y, a);
+                }
+                3 => {
+                    let (fun, [x, y, z]) = open(f);
+                    return std::mem::transmute::<*const (), Fn4>(fun)(x, y, z, a);
+                }
+                _ => {}
+            }
+        }
+        lean_apply_n(f, &[a])
+    }
+}
+
+/// Applies the closure `f` to `a` and `b`, consuming all three.
+#[inline]
+pub unsafe fn lean_apply_2(f: Obj, a: Obj, b: Obj) -> Obj {
+    unsafe {
+        if lacks(f, 2) {
+            match lean_closure_num_fixed(f) {
+                0 => {
+                    let (fun, []) = open(f);
+                    return std::mem::transmute::<*const (), Fn2>(fun)(a, b);
+                }
+                1 => {
+                    let (fun, [x]) = open(f);
+                    return std::mem::transmute::<*const (), Fn3>(fun)(x, a, b);
+                }
+                2 => {
+                    let (fun, [x, y]) = open(f);
+                    return std::mem::transmute::<*const (), Fn4>(fun)(x, y, a, b);
+                }
+                _ => {}
+            }
+        }
+        lean_apply_n(f, &[a, b])
+    }
+}
+
 macro_rules! apply_k {
     ($name:ident, $($a:ident),+) => {
-        // The arities mirror `lean.h`'s `lean_apply_1` .. `lean_apply_16`.
+        // With the two above, the arities mirror `lean.h`'s `lean_apply_1` .. `lean_apply_16`.
         #[allow(clippy::too_many_arguments)]
         #[inline]
         pub unsafe fn $name(f: Obj, $($a: Obj),+) -> Obj {
@@ -176,8 +255,6 @@ macro_rules! apply_k {
     };
 }
 
-apply_k!(lean_apply_1, a1);
-apply_k!(lean_apply_2, a1, a2);
 apply_k!(lean_apply_3, a1, a2, a3);
 apply_k!(lean_apply_4, a1, a2, a3, a4);
 apply_k!(lean_apply_5, a1, a2, a3, a4, a5);
@@ -280,10 +357,21 @@ mod tests {
         objects.iter().map(|o| unsafe { get_rc(*o) }).collect()
     }
 
+    unsafe fn apply(f: Obj, args: &[Obj]) -> Obj {
+        unsafe {
+            match *args {
+                [a] => lean_apply_1(f, a),
+                [a, b] => lean_apply_2(f, a, b),
+                _ => lean_apply_n(f, args),
+            }
+        }
+    }
+
     /// TEST0418: a call passes the captured and given arguments in order and leaves each owned once
     ///
     /// For each arity and split into captured and given arguments, called in one step and in two,
-    /// with a closure nothing else holds and one that is held elsewhere.
+    /// with a closure nothing else holds and one that is held elsewhere. One and two arguments go
+    /// through the functions of their own that programs call.
     #[test]
     fn test0418_a_call_passes_the_arguments_in_order_and_leaves_each_owned_once() {
         unsafe {
@@ -321,15 +409,15 @@ mod tests {
 
                         let f = make();
                         give(&objects[fixed..]);
-                        check(lean_apply_n(f, &objects[fixed..]), held(f), &what);
+                        check(apply(f, &objects[fixed..]), held(f), &what);
 
                         // Too few arguments, then the rest.
                         for split in fixed + 1..arity {
                             let f = make();
                             give(&objects[fixed..]);
-                            let partial = lean_apply_n(f, &objects[fixed..split]);
+                            let partial = apply(f, &objects[fixed..split]);
                             assert_eq!(lean_closure_num_fixed(partial) as usize, split, "{what}");
-                            check(lean_apply_n(partial, &objects[split..]), held(f), &format!("{what}, {split} first"));
+                            check(apply(partial, &objects[split..]), held(f), &format!("{what}, {split} first"));
                         }
 
                         // One argument too many: the first function returns the closure of the rest.
@@ -343,7 +431,7 @@ mod tests {
                         give(&objects[fixed..]);
                         let mut args = vec![first];
                         args.extend_from_slice(&objects[fixed..]);
-                        let r = lean_apply_n(outer, &args);
+                        let r = apply(outer, &args);
                         assert_eq!(get_rc(first), 1, "{what}, one too many");
                         lean_dec(first);
                         if shared {

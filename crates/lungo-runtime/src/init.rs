@@ -4,6 +4,10 @@
 //! is marked persistent (never reference counted or freed), which is how Lean treats closed
 //! terms and how its interpreter treats every constant. Declarations with `[init]` attributes
 //! run during module initialization, in module order, exactly once.
+//!
+//! Strings, small numbers and functions as values need no evaluation: they are laid out when the
+//! program is compiled ([`StaticString`], [`StaticClosure`], [`StaticUint32`]), and reading one
+//! takes no check.
 
 use crate::object::*;
 use std::sync::OnceLock;
@@ -57,6 +61,82 @@ impl<T: Copy + Send + Sync + 'static> LazyScalar<T> {
 impl<T: Copy + Send + Sync + 'static> Default for LazyScalar<T> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The size of an object laid out in the program, [`PREFIX`] bytes before it.
+#[repr(C, align(8))]
+struct Size(usize);
+
+const _: () = assert!(size_of::<Size>() == PREFIX);
+
+/// A string constant: its `N` bytes end in a NUL.
+#[repr(C)]
+pub struct StaticString<const N: usize> {
+    size: Size,
+    object: StringObject,
+    bytes: [u8; N],
+}
+
+// SAFETY: a persistent object is never written to.
+unsafe impl<const N: usize> Sync for StaticString<N> {}
+
+impl<const N: usize> StaticString<N> {
+    /// The string of `bytes`, which are UTF-8 and a NUL, with `length` characters.
+    pub const fn new(bytes: &[u8; N], length: usize) -> Self {
+        let size = Size(size_of::<StringObject>() + N);
+        StaticString { size, object: StringObject::persistent(N, length), bytes: *bytes }
+    }
+
+    #[inline(always)]
+    pub const fn get(&'static self) -> Obj {
+        Obj::from_raw(unsafe { (&raw const *self).byte_add(PREFIX) as *mut Object })
+    }
+}
+
+/// A function as a value.
+#[repr(C)]
+pub struct StaticClosure {
+    size: Size,
+    object: ClosureObject,
+}
+
+// SAFETY: a persistent object is never written to.
+unsafe impl Sync for StaticClosure {}
+
+impl StaticClosure {
+    /// The closure of `fun`, which takes `arity` objects as [`lean_alloc_closure`] says.
+    pub const fn new(fun: *const (), arity: u16) -> Self {
+        StaticClosure { size: Size(size_of::<ClosureObject>()), object: ClosureObject::persistent(fun, arity) }
+    }
+
+    #[inline(always)]
+    pub const fn get(&'static self) -> Obj {
+        Obj::from_raw(unsafe { (&raw const *self).byte_add(PREFIX) as *mut Object })
+    }
+}
+
+/// A `UInt32` where an object is expected: a scalar if that has room for it, as
+/// [`lean_box_uint32`] makes it, or else an object.
+#[repr(C)]
+pub struct StaticUint32 {
+    size: Size,
+    object: Object,
+    value: u32,
+}
+
+impl StaticUint32 {
+    pub const fn new(value: u32) -> Self {
+        StaticUint32 { size: Size(size_of::<Object>() + 4), object: Object::persistent(0), value }
+    }
+
+    #[inline(always)]
+    pub const fn get(&'static self) -> Obj {
+        if usize::BITS == 32 {
+            Obj::from_raw(unsafe { (&raw const *self).byte_add(PREFIX) as *mut Object })
+        } else {
+            lean_box(self.value as usize)
+        }
     }
 }
 
@@ -208,4 +288,62 @@ pub fn run_main(initialize: impl FnOnce(), main: MainFn, returns_exit_code: bool
     crate::task::finalize_task_manager();
     crate::io::flush_stdio();
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn second(a: Obj, b: Obj) -> Obj {
+        unsafe { lean_dec(a) };
+        b
+    }
+
+    /// TEST0435: a constant laid out in the program is the value the runtime would make, and
+    /// nothing changes or frees it
+    #[test]
+    fn test0435_a_constant_laid_out_in_the_program_is_the_value_the_runtime_would_make() {
+        static TEXT: StaticString<8> = StaticString::new(b"na\xc3\xafve!\0", 6);
+        static EMPTY: StaticString<1> = StaticString::new(b"\0", 0);
+        static LARGE: StaticString<70001> = StaticString::new(
+            &{
+                let mut b = [b'a'; 70001];
+                b[70000] = 0;
+                b
+            },
+            70000,
+        );
+        static SECOND: StaticClosure = StaticClosure::new(second as *const (), 2);
+        static NUMBER: StaticUint32 = StaticUint32::new(u32::MAX);
+        unsafe {
+            for (laid, text) in [(TEXT.get(), "na\u{ef}ve!"), (EMPTY.get(), ""), (LARGE.get(), &"a".repeat(70000))] {
+                let made = lean_mk_string(text);
+                assert_eq!(lean_string_str(laid), text);
+                assert_eq!(*lean_string_cstr(laid).add(text.len()), 0, "it ends in a NUL");
+                assert_eq!(lean_string_len(laid), lean_string_len(made));
+                assert!(crate::string::lean_string_eq(laid, made) && crate::sharecommon::sharecommon_eq(laid, made));
+                assert_eq!(crate::sharecommon::sharecommon_hash(laid), crate::sharecommon::sharecommon_hash(made));
+                lean_inc(laid);
+                lean_mark_persistent(laid);
+                lean_mark_mt(laid);
+                for _ in 0..3 {
+                    lean_dec(laid);
+                }
+                assert!(lean_is_persistent(laid));
+                // Changing it makes another string.
+                let longer = crate::string::externs::lean_string_push(laid, 'x' as u32);
+                assert_eq!((lean_string_str(laid), lean_string_str(longer)), (text, &*format!("{text}x")));
+                lean_dec(longer);
+                lean_dec(made);
+            }
+            for _ in 0..3 {
+                let partial = crate::apply::lean_apply_1(SECOND.get(), lean_mk_string("dropped"));
+                assert_eq!(crate::apply::lean_apply_1(partial, lean_box(5)), lean_box(5));
+                assert_eq!(crate::apply::lean_apply_2(SECOND.get(), lean_box(1), lean_box(2)), lean_box(2));
+            }
+            assert!(lean_is_persistent(SECOND.get()));
+            assert_eq!(lean_unbox_uint32(NUMBER.get()), u32::MAX);
+            lean_dec(NUMBER.get());
+        }
+    }
 }

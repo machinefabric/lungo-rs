@@ -16,6 +16,8 @@
 //! into one process.
 
 use super::syntax::{c_type, comment, string, word_offset};
+use crate::core::closures::{check_closure, takes_arg_array};
+use crate::core::constants::{Laid, laid_out};
 use crate::core::externs::{ExternPlan, Implementation};
 use crate::core::names::mangle;
 use crate::core::writer::Writer;
@@ -28,12 +30,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// Lean's C emitter.
 pub fn c_params(params: &[Param]) -> Vec<&Param> {
     params.iter().filter(|p| p.ty != IrType::Void).collect()
-}
-
-/// Whether the declaration takes its arguments as an array, as Lean's boxed variants of
-/// functions with more than 16 parameters do.
-pub fn takes_arg_array(decl: &Declaration) -> bool {
-    decl.params.len() > 16 && decl.name.ends_with("._boxed")
 }
 
 /// Emits the C of every declaration of a program.
@@ -61,6 +57,14 @@ fn from_bits(ty: IrType, bits: &str) -> String {
         IrType::Float => format!("lungo_double_of_bits({bits})"),
         IrType::Float32 => format!("lungo_float_of_bits({bits})"),
         other => format!("({})({bits})", c_type(other)),
+    }
+}
+
+/// The literal `n` of the integer type `ty`.
+fn integer(ty: IrType, n: &str) -> String {
+    match ty {
+        IrType::Uint64 | IrType::Usize => format!("({})UINT64_C({n})", c_type(ty)),
+        _ => format!("({}){n}u", c_type(ty)),
     }
 }
 
@@ -194,6 +198,33 @@ impl<'a> Emitter<'a> {
     fn constant(&self, w: &mut Writer, decl: &'a Declaration, block: &'a Block) -> Result<(), CodegenError> {
         let m = self.symbol(&decl.name);
         let t = c_type(decl.result);
+        if let Some(laid) = laid_out(block) {
+            let value = match laid {
+                Laid::Number(n) => integer(decl.result, n),
+                Laid::Scalar(n) => format!("lungo_box({n}u)"),
+                Laid::Uint32(n) => {
+                    w.line(format!("LUNGO_STATIC_UINT32({m}__static, {n}u);"));
+                    format!("LUNGO_STATIC_UINT32_OBJ({m}__static)")
+                }
+                Laid::Text(s) => {
+                    let (n, chars) = (s.len() + 1, s.chars().count());
+                    w.line(format!("LUNGO_STATIC_STRING({m}__static, {n}, {chars}, {});", string(s.as_bytes())));
+                    format!("LUNGO_STATIC_OBJ({m}__static)")
+                }
+                Laid::Function(function) => {
+                    let callee = self.decl(function)?;
+                    check_closure(decl, callee)?;
+                    let arity = callee.params.len();
+                    w.line(format!("LUNGO_STATIC_CLOSURE({m}__static, {}, {arity});", self.symbol(function)));
+                    format!("LUNGO_STATIC_OBJ({m}__static)")
+                }
+            };
+            w.open(format!("{} {{", self.prototype(decl)));
+            w.line(format!("return {value};"));
+            w.close("}");
+            w.line("");
+            return Ok(());
+        }
         w.open(format!("static {t} {m}__init(void) {{"));
         let mut f = FnCtx::new(self, decl, block, false)?;
         f.declare(w);
@@ -602,20 +633,7 @@ impl<'e, 'a> FnCtx<'e, 'a> {
             }
             Expr::Pap { function, args } => {
                 let callee = self.e.decl(function)?;
-                if callee.params.len() > 16 && !takes_arg_array(callee) {
-                    return Err(CodegenError::adapter(
-                        &self.decl.name,
-                        format!(
-                            "closure over {function}, which has more than 16 parameters but is not a boxed variant"
-                        ),
-                    ));
-                }
-                if callee.params.iter().any(|p| p.ty == IrType::Void || p.ty.is_scalar()) {
-                    return Err(CodegenError::adapter(
-                        &self.decl.name,
-                        format!("closure over {function}, whose parameters are not all boxed"),
-                    ));
-                }
+                check_closure(self.decl, callee)?;
                 w.line(format!(
                     "{x} = lungo_alloc_closure((void *){}, {}, {});",
                     self.e.symbol(function),
@@ -686,8 +704,7 @@ impl<'e, 'a> FnCtx<'e, 'a> {
                                 "numeric literal of floating-point type",
                             ));
                         }
-                        IrType::Uint64 | IrType::Usize => format!("({})UINT64_C({n})", c_type(ty)),
-                        _ => format!("({}){n}u", c_type(ty)),
+                        _ => integer(ty, n),
                     };
                     w.line(format!("{x} = {value};"));
                 } else {

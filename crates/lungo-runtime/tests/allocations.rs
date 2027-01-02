@@ -255,6 +255,30 @@ fn test0420_freeing_an_object_of_up_to_16_others_allocates_nothing() {
     }
 }
 
+/// TEST0437: an object whose number of fields the program knows is freed with each of them, and
+/// only when nothing else holds it
+#[test]
+fn test0437_an_object_of_known_fields_is_freed_with_each_of_them() {
+    unsafe {
+        for n in 0..=6u32 {
+            let held: Vec<Obj> = (0..n).map(|i| lean_box_float(i as f64)).collect();
+            held.iter().for_each(|f| lean_inc(*f));
+            let o = node(&held);
+            lean_inc(o);
+            let (nothing, ()) = freed(|| lean_dec_ref_known(o, n));
+            assert_eq!(nothing, NOTHING, "{n} fields, while something else holds the object");
+            assert!(held.iter().all(|f| get_rc(*f) == 2));
+            let own = memory_of(o);
+            let (only_it, ()) = freed(|| lean_dec_ref_known(o, n));
+            assert_eq!(only_it, own, "{n} fields, each held elsewhere");
+            assert!(held.iter().all(|f| lean_is_exclusive(*f)), "{n} fields, each given up once");
+            let o = node(&held);
+            let (all, ()) = freed(|| lean_dec_ref_known(o, n));
+            assert_eq!(all.bytes, own.bytes + 16 * n as usize, "{n} fields that end with it");
+        }
+    }
+}
+
 /// TEST0421: a structure of any depth and width is freed whole, on a small stack
 #[test]
 fn test0421_a_structure_of_any_depth_and_width_is_freed_whole_on_a_small_stack() {
