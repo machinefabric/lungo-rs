@@ -13,14 +13,13 @@ fn main() -> lungo_build::Result<()> {
     let text = std::fs::read_to_string(project.join("lakefile.toml")).expect("the benchmark lakefile exists");
     let config: toml::Table = toml::from_str(&text).expect("the benchmark lakefile is valid TOML");
     let env = lungo_build::Environment::native(manifest.clone(), out.join("c-analysis"), out.join("c-work"));
-    // `LUNGO_BENCH_BY_FUNCTION=1` measures the programs as Lean compiled each function.
-    println!("cargo::rerun-if-env-changed=LUNGO_BENCH_BY_FUNCTION");
-    let whole = std::env::var_os("LUNGO_BENCH_BY_FUNCTION").is_none();
     let (mut modules, mut rust, mut c) = (String::new(), String::new(), String::new());
     for exe in config["lean_exe"].as_array().expect("the benchmark project declares executables") {
         let name = exe["name"].as_str().expect("executable name");
         let root = exe["root"].as_str().expect("executable root module");
-        let cfg = lungo_build::configure().root_module(root).name(name).whole_program(whole);
+        let cfg = lungo_build::configure().root_module(root).name(name);
+        #[cfg(feature = "by-function")]
+        let cfg = cfg.whole_program(false);
         cfg.clone().compile_lean(&project)?;
         writeln!(modules, "#[allow(dead_code)]\nmod p_{name} {{ lungo::include_lean!({name:?}); }}").unwrap();
         writeln!(rust, "        {name:?} => Some(p_{name}::__lean_main_with(args)),").unwrap();

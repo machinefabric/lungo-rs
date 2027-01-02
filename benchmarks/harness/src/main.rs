@@ -89,6 +89,12 @@ const ROUTES: &[Side] = &[
         allocator: false,
     },
     Side {
+        name: "lungo-c",
+        command: |b, p| vec![b.get("tree"), "c".into(), p.into()],
+        main: true,
+        allocator: false,
+    },
+    Side {
         name: "rust-aeneas",
         command: |b, p| vec![b.get("rust"), "aeneas".into(), p.into()],
         main: true,
@@ -127,9 +133,14 @@ const ROUTES: &[Side] = &[
     },
 ];
 
+/// The programs written in Lean alone, to measure lungo beside native Lean.
+const LEAN_ONLY: [&str; 7] = ["matmul", "loopstate", "hashmap", "sieve", "interp", "churn", "kept"];
+
 /// Whether a side has a program: `routes/README.md` says why one does not.
 fn has(side: &str, program: &str) -> bool {
     match side {
+        "native" | "lungo-rust" | "lungo-c" => true,
+        _ if LEAN_ONLY.contains(&program) => false,
         "rust-aeneas" | "rust-aeneas-mimalloc" => program != "nat_big",
         "rust-idiomatic" | "rust-idiomatic-mimalloc" => {
             ["rbmap", "qsort", "array_shared", "nat_big", "strings", "bytearray", "json"].contains(&program)
@@ -934,7 +945,7 @@ fn environment(options: &Options) -> Value {
         "rustc": tool(Path::new("rustc"), &["--version", "--verbose"]),
         "lungo": tool(Path::new("git"), &["-C", &root().to_string_lossy(), "describe", "--always", "--dirty", "--tags"]),
         "lungo_commit": tool(Path::new("git"), &["-C", &root().to_string_lossy(), "rev-parse", "HEAD"]),
-        "released_lungo": "1.132.0",
+        "released_lungo": "1.138.192",
         "native_compile_command": native_compile_command(),
         "rustflags": std::env::var("RUSTFLAGS").ok(),
         "cargo_profile": read(&root().join("Cargo.toml")),
@@ -949,7 +960,7 @@ fn environment(options: &Options) -> Value {
             "native": "lake build, buildType release: leanc -O3 -DNDEBUG, mimalloc as Lean ships it",
             "lungo-rust": "cargo build --release, opt-level 3, Cargo's other defaults (16 codegen units, thin-local LTO), the system's allocator",
             "lungo-c": "the generated C with clang -O3 -DNDEBUG, linked with the runtime built as lungo-rust's",
-            "released-rust, released-c": "the same with lungo =1.132.0 from crates.io",
+            "released-rust, released-c": "the same with lungo =1.138.192 from crates.io",
             "rust-aeneas, rust-idiomatic": "cargo build --release, as lungo-rust; with -mimalloc, the mimalloc crate as the global allocator",
             "ocaml": "ocamlopt without flambda, its defaults",
             "dafny": "dafny build --target cs, run by dotnet with its defaults: starting and compiling at run time are in the times",

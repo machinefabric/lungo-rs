@@ -49,6 +49,6 @@ command line and prints a checksum of everything it computed. `allocator = true`
 with the allocators exchanged: lungo on mimalloc, and Lean's runtime on the system's allocator
 (`native/system-allocator.c`).
 
-`LUNGO_BENCH_BY_FUNCTION=1` in the environment of a build compiles the programs without
+The feature `by-function` of `bench-programs` compiles the programs without
 [the whole-program stage](https://machinefabric.com/lungo/docs/explanation/whole-program), each function as
 Lean compiled it.

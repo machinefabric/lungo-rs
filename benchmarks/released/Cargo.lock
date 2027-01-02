@@ -50,9 +50,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.16.0"
+version = "1.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
+checksum = "355a626255fbe048b67062f9259b69c73477cf818a1e6a2d106bc5a02759bf6d"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -158,9 +158,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.18"
+version = "0.1.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+checksum = "0d1b9ec354a411fa7d951de8ee54c378126d56a67bb89840242de8472ee9322c"
 
 [[package]]
 name = "generic-array"
@@ -234,9 +234,9 @@ dependencies = [
 
 [[package]]
 name = "lungo"
-version = "1.132.0"
+version = "1.138.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1920c4d8f3695f0d28f2ba4f5d82986ca3f9a3cdc5c1fe6e1da0173786a70a0c"
+checksum = "899d998d98ad01930b81826c0367eb8e08a744c0e5fb9441f46def68c5e440ec"
 dependencies = [
  "lungo-runtime",
  "num-bigint",
@@ -245,18 +245,18 @@ dependencies = [
 
 [[package]]
 name = "lungo-bir"
-version = "1.132.0"
+version = "1.138.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6688320570b0d87e421da132839f49ea41b6f4c0acf16a61fbc66f7097bb824"
+checksum = "c645185b1d7915524a9b3ae4adf6b0052ddb968b6bfcbafd58600be3bc73991d"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "lungo-build"
-version = "1.132.0"
+version = "1.138.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d792998d7dace4aaed8672718feec5e736d5e3046df8005288e2fa22ed14e3df"
+checksum = "08ace7db3dd08305d53c4220bbf08ba0267ebc1669762caada9031ac4323fd9d"
 dependencies = [
  "lungo-codegen",
  "lungo-driver",
@@ -267,9 +267,9 @@ dependencies = [
 
 [[package]]
 name = "lungo-codegen"
-version = "1.132.0"
+version = "1.138.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7c7a0dc46ee026b7a5d3f984bf7bf546115ef61270dcd95827cdd9bd790311e"
+checksum = "cfed9921177e5fbaa62a48303c5305de916fcb365faaea8c9bc8cf075d1dcab0"
 dependencies = [
  "lungo-bir",
  "lungo-protocol",
@@ -281,9 +281,9 @@ dependencies = [
 
 [[package]]
 name = "lungo-driver"
-version = "1.132.0"
+version = "1.138.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "febc6d341a03c537b38b56127d971575e7c5bc755fb4d3ec096907577a536c78"
+checksum = "52df5160cb299d523f90b10580c01e5d357c30fa51271fd78942c99bb998f546"
 dependencies = [
  "blake3",
  "dunce",
@@ -300,9 +300,9 @@ dependencies = [
 
 [[package]]
 name = "lungo-protocol"
-version = "1.132.0"
+version = "1.138.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "633cce4f308987f7ad8abb03a2a078b58fb7dd2e419a74850c190f181eaf447a"
+checksum = "36686f0d140a2f7fdd3bdf0723162482acaad5d76d0eb0ae58052dad5588071c"
 dependencies = [
  "ciborium",
  "lungo-bir",
@@ -311,9 +311,9 @@ dependencies = [
 
 [[package]]
 name = "lungo-runtime"
-version = "1.132.0"
+version = "1.138.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4e88e9ed05494fcc82730917d0b5e15a31c04ae066552b6701b506ef543c48b"
+checksum = "935da9d1bbe4e31364ff69a457fb85b8fc905ca473ade406c0eb87e7457bd732"
 dependencies = [
  "getrandom",
  "libc",
@@ -424,14 +424,14 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.15",
 ]
 
 [[package]]
 name = "serde_json"
-version = "1.0.157"
+version = "1.0.158"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+checksum = "32677bed4724cf5acfc0a6e253be59bdf934239bd35e0e5f7c67966db69bf39a"
 dependencies = [
  "itoa",
  "memchr",
@@ -479,9 +479,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.12"
+version = "3.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b72eeaa69e2cd64084ba427a92c2838858189ee7942021345e2e5cedf20f3ae5"
+checksum = "6748d478e5cb88a3b8c8c10c8fc0923473780cb4dd5daab8a4218d868aa75347"
 dependencies = [
  "proc-macro2",
  "quote",

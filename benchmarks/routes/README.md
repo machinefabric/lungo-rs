@@ -24,6 +24,9 @@ to a machine integer; its `nat` is a big integer. They run in the rounds `--extr
 The speed of the first is that of the Rust itself; Aeneas adds nothing to the program. The same
 holds for the other verifiers of Rust that leave the program as it is.
 
+`matmul`, `loopstate`, `hashmap`, `sieve`, `interp`, `churn` and `kept` are written in Lean alone: here
+they run natively and through lungo's Rust and C.
+
 ## Which programs Aeneas accepts
 
 Each file in `rust/src/aeneas` stands alone, so that it can be given to Charon and Aeneas:

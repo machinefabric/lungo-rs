@@ -8,6 +8,8 @@ description = "The Lean benchmark programs, compiled by lungo's Rust and C backe
 [features]
 # mimalloc in place of the system's allocator, for the table that tells the allocator from the runtime.
 mimalloc = ["dep:mimalloc"]
+# Each function as Lean compiled it, without the whole-program stage.
+by-function = []
 
 [dependencies]
 lungo = { path = "../../crates/lungo" }
