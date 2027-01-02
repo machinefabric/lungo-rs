@@ -22,6 +22,7 @@ members = [
     "examples/sort",
     "compiler-tests/runner",
     "compiler-tests/facade-runner",
+    "compiler-tests/header",
     "compiler-tests/host",
     "compiler-tests/shaping",
     "compiler-tests/gates",
@@ -29,7 +30,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "1.148.303"
+version = "1.149.357"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -41,13 +42,13 @@ homepage = "https://machinefabric.com/lungo/"
 # The lungo crates are released together and depend on each other's unstable internals (the
 # generated code, the Bridge IR, the worker protocol), so they require each other's exact
 # version.
-lungo = { path = "crates/lungo", version = "=1.148.303" }
-lungo-bir = { path = "crates/lungo-bir", version = "=1.148.303" }
-lungo-build = { path = "crates/lungo-build", version = "=1.148.303" }
-lungo-codegen = { path = "crates/lungo-codegen", version = "=1.148.303" }
-lungo-driver = { path = "crates/lungo-driver", version = "=1.148.303" }
-lungo-protocol = { path = "crates/lungo-protocol", version = "=1.148.303" }
-lungo-runtime = { path = "crates/lungo-runtime", version = "=1.148.303" }
+lungo = { path = "crates/lungo", version = "=1.149.357" }
+lungo-bir = { path = "crates/lungo-bir", version = "=1.149.357" }
+lungo-build = { path = "crates/lungo-build", version = "=1.149.357" }
+lungo-codegen = { path = "crates/lungo-codegen", version = "=1.149.357" }
+lungo-driver = { path = "crates/lungo-driver", version = "=1.149.357" }
+lungo-protocol = { path = "crates/lungo-protocol", version = "=1.149.357" }
+lungo-runtime = { path = "crates/lungo-runtime", version = "=1.149.357" }
 
 cc = "1.2"
 ciborium = "0.2.2"

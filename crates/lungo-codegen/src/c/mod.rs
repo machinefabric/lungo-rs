@@ -137,7 +137,9 @@ pub fn generate_program(input: &ProgramInput) -> Result<Program, Vec<CodegenErro
     h.line(format!("#define {guard}"));
     h.line("#include \"lungo.h\"");
     h.line("");
-    emitter.declarations(&mut h, &all);
+    if let Err(e) = emitter.declarations(&mut h, &all) {
+        errors.push(e);
+    }
     for decl in program.declarations.iter().filter(|d| crate::is_extern(d)) {
         if let Some(crate::Resolution::Application { .. }) = externs.resolutions.get(&decl.name) {
             h.line(format!("{};", boundary::host_adapter_prototype(&prefix, decl)));

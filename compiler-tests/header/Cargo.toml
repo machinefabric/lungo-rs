@@ -1,0 +1,14 @@
+[package]
+name = "header"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Runs the operations lungo.h does inline beside the runtime's own"
+
+[dependencies]
+lungo-runtime = { workspace = true, features = ["capi"] }
+
+[build-dependencies]
+cc.workspace = true
+lungo-runtime.workspace = true

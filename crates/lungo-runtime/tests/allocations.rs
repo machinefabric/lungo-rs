@@ -241,7 +241,7 @@ unsafe fn node(fields: &[Obj]) -> Obj {
 fn test0420_freeing_an_object_of_up_to_16_others_allocates_nothing() {
     unsafe {
         for n in 0..=16 {
-            let fields: Vec<Obj> = (0..n).map(|i| number(i as usize)).collect();
+            let fields: Vec<Obj> = (0..n).map(|i| number(i)).collect();
             let o = node(&fields);
             let (allocated, (freed, ())) = allocations(|| freed(|| lean_dec(o)));
             // Each number takes 16 bytes.
@@ -333,7 +333,7 @@ fn test0421_a_structure_of_any_depth_and_width_is_freed_whole_on_a_small_stack()
     unsafe fn chain(length: usize, next_is_last: bool) -> Obj {
         unsafe {
             (0..length).fold(lean_box(0), |next, i| {
-                let number = number(i as usize);
+                let number = number(i);
                 node(&if next_is_last { [number, next] } else { [next, number] })
             })
         }

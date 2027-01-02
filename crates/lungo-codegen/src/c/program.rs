@@ -10,7 +10,9 @@
 //! * `case` is a `switch` whose last alternative is the default, as Lean's emitter does;
 //! * nullary declarations are constants, evaluated once and persistent;
 //! * reference counting, constructor layout, boxing and closures use the inline functions of
-//!   `lungo.h`, primitives are the runtime's `lungo_<symbol>` functions.
+//!   `lungo.h`; primitives are its `lungo_inline_<symbol>` functions, or the runtime's
+//!   `lungo_<symbol>` where there is none, and the Lean declarations they implement are inline
+//!   functions of the program's header.
 //!
 //! Every symbol is prefixed with the program's prefix, so that several generated programs link
 //! into one process.
@@ -18,11 +20,12 @@
 use super::syntax::{c_type, comment, string, word_offset};
 use crate::core::closures::{check_closure, takes_arg_array};
 use crate::core::constants::{Laid, laid_out};
-use crate::core::externs::{ExternPlan, Implementation};
+use crate::core::externs::{ExternPlan, Implementation, Resolution};
 use crate::core::names::mangle;
 use crate::core::writer::Writer;
 use crate::{CodegenError, SourceIndex};
 use lungo_bir::{Alt, Arg, Block, Body, CtorInfo, Declaration, Expr, IrType, Literal, Param, Stmt, Terminator};
+use lungo_runtime::header;
 use lungo_runtime::releases::ToolchainConstant;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -96,20 +99,36 @@ impl<'a> Emitter<'a> {
         if params.is_empty() { format!("{ret} {m}(void)") } else { format!("{ret} {m}({})", params.join(", ")) }
     }
 
-    /// The declarations other files need: the prototype of every function and the
-    /// initialization cells the program's initializer sets.
-    pub fn declarations(&self, w: &mut Writer, decls: &[&'a Declaration]) {
+    /// The declarations other files need: the prototype of every function, the initialization cells
+    /// the program's initializer sets, and the whole function of a Lean declaration that the
+    /// runtime implements, so that calling it costs no more than the runtime's own function.
+    pub fn declarations(&self, w: &mut Writer, decls: &[&'a Declaration]) -> Result<(), CodegenError> {
         for decl in decls {
+            if self.in_runtime(decl) {
+                self.extern_wrapper(w, decl)?;
+                continue;
+            }
             if let Some(_init) = self.init_values.get(decl.name.as_str()) {
                 let cell = if decl.result.is_scalar() { "lungo_init_bits" } else { "lungo_init_obj" };
                 w.line(format!("extern {cell} {}I_{};", self.prefix, mangle(&decl.name)));
             }
             w.line(format!("{};", self.prototype(decl)));
         }
+        Ok(())
     }
 
-    /// Emits the C items for `decl`.
+    /// Whether `decl` is a function the runtime implements.
+    fn in_runtime(&self, decl: &Declaration) -> bool {
+        matches!(decl.body, Body::Extern { .. })
+            && !self.init_values.contains_key(decl.name.as_str())
+            && matches!(self.externs.resolutions.get(&decl.name), Some(Resolution::Intrinsic(_)))
+    }
+
+    /// Emits the C items for `decl`, but for those [`Self::declarations`] defines.
     pub fn declaration(&self, w: &mut Writer, decl: &'a Declaration) -> Result<(), CodegenError> {
+        if self.in_runtime(decl) {
+            return Ok(());
+        }
         let origin = decl.origin.as_deref().unwrap_or(&decl.name);
         w.line(comment(&format!("Lean: {}", decl.name)));
         if origin != decl.name {
@@ -159,7 +178,9 @@ impl<'a> Emitter<'a> {
         let value = match &call.implementation {
             Implementation::Lean(implementation) => format!("{}({args})", self.symbol(implementation)),
             Implementation::Intrinsic(intrinsic) => {
-                format!("{}({args})", lungo_runtime::header::primitive_symbol(intrinsic.function))
+                let symbol = header::inline_symbol(intrinsic.function)
+                    .unwrap_or_else(|| header::primitive_symbol(intrinsic.function));
+                format!("{symbol}({args})")
             }
             Implementation::Toolchain(constant) => match constant {
                 ToolchainConstant::Nat(n) => format!("lungo_box({n}u)"),
@@ -175,7 +196,8 @@ impl<'a> Emitter<'a> {
                 format!("{}({args})", super::boundary::host_adapter_symbol(self.prefix, &decl.name))
             }
         };
-        w.open(format!("{} {{", self.prototype(decl)));
+        let inline = if self.in_runtime(decl) { "LUNGO_INLINE " } else { "" };
+        w.open(format!("{inline}{} {{", self.prototype(decl)));
         // Erased parameters (proofs, types) are not passed to the implementation.
         for p in c_params(&decl.params) {
             if !call.args.contains(&p.var) {
@@ -793,6 +815,7 @@ fn scalar_accessor(ty: IrType, op: &str) -> Result<String, CodegenError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lungo_bir::ExternEntry;
 
     /// TEST0445: references are counted with a check for a scalar in C as in Rust
     #[test]
@@ -812,5 +835,42 @@ mod tests {
         let text = w.finish();
         let counted: Vec<&str> = text.lines().map(str::trim).filter(|l| l.contains("(x_1")).collect();
         assert_eq!(counted, ["lungo_inc(x_1);", "lungo_inc_n(x_1, 3);", "lungo_dec(x_1);"]);
+    }
+
+    /// TEST0447: a Lean declaration that the runtime implements is an inline function of the
+    /// program's header, on the operation lungo.h does inline where there is one
+    #[test]
+    fn test0447_what_the_runtime_implements_is_inline_in_the_programs_header() {
+        let extern_of = |name: &str, symbol: &str| {
+            let selected = ExternEntry::Standard { backend: "all".into(), symbol: symbol.into() };
+            let body = Body::Extern { entries: vec![selected.clone()], selected, exported_by: None };
+            let param = |var| Param { var, ty: IrType::Tobject, borrow: true };
+            let (name, module, result) = (name.to_owned(), "M".to_owned(), IrType::Tobject);
+            Declaration { name, module, origin: None, params: vec![param(1), param(2)], result, body }
+        };
+        let all = [extern_of("sum", "lean_nat_add"), extern_of("gcd", "lean_nat_gcd")];
+        let mut externs = ExternPlan::default();
+        for (decl, symbol) in all.iter().zip(["lean_nat_add", "lean_nat_gcd"]) {
+            let intrinsic = lungo_runtime::registry::intrinsics().find(|i| i.symbol == symbol).unwrap();
+            externs.resolutions.insert(decl.name.clone(), Resolution::Intrinsic(intrinsic));
+        }
+        let sources = SourceIndex::new(&[], "");
+        let (decls, init_values) = (HashMap::new(), HashMap::new());
+        let e = Emitter { decls, externs: &externs, sources: &sources, init_values, prefix: "p_" };
+        let (mut header, mut module) = (Writer::new(), Writer::new());
+        e.declarations(&mut header, &all.iter().collect::<Vec<_>>()).expect("valid declarations");
+        all.iter().for_each(|d| e.declaration(&mut module, d).expect("a valid declaration"));
+        let text = header.finish();
+        let defined: Vec<&str> = text.lines().filter(|l| l.contains("l_")).collect();
+        assert_eq!(
+            defined,
+            [
+                "LUNGO_INLINE lungo_obj p_l_sum(lungo_obj x_1, lungo_obj x_2) {",
+                "LUNGO_INLINE lungo_obj p_l_gcd(lungo_obj x_1, lungo_obj x_2) {",
+            ]
+        );
+        assert!(text.contains("= lungo_inline_lean_nat_add(x_1, x_2);"), "{text}");
+        assert!(text.contains("= lungo_lean_nat_gcd(x_1, x_2);"), "{text}");
+        assert_eq!(module.finish(), "");
     }
 }

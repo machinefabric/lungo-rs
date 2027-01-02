@@ -6,6 +6,8 @@
 //! in sync.
 
 use crate::registry::{self, Ty};
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
 /// `lungo.h`, the header of the runtime's C library that generated C programs include.
 pub const HEADER: &str = include_str!("../include/lungo.h");
@@ -60,6 +62,16 @@ pub fn primitive_symbol(function: &str) -> String {
         Some((instance, name)) => format!("lungo_{name}_{instance}"),
         None => format!("lungo_{function}"),
     }
+}
+
+/// The inline function of [`HEADER`] that does what the primitive whose function is `function` does,
+/// if there is one.
+pub fn inline_symbol(function: &str) -> Option<String> {
+    static INLINE: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+        let definitions = HEADER.lines().filter(|l| l.starts_with("LUNGO_INLINE "));
+        definitions.filter_map(|l| l.split(" lungo_inline_").nth(1)?.split('(').next()).collect()
+    });
+    INLINE.contains(function).then(|| format!("lungo_inline_{function}"))
 }
 
 /// One declaration per runtime primitive, sorted by function: the generated section of

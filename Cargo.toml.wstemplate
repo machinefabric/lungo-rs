@@ -22,6 +22,7 @@ members = [
     "examples/sort",
     "compiler-tests/runner",
     "compiler-tests/facade-runner",
+    "compiler-tests/header",
     "compiler-tests/host",
     "compiler-tests/shaping",
     "compiler-tests/gates",

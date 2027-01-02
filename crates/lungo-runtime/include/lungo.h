@@ -178,7 +178,16 @@ LUNGO_SCALAR_FIELD(float, double)
 LUNGO_SCALAR_FIELD(float32, float)
 #undef LUNGO_SCALAR_FIELD
 
-lungo_obj lungo_alloc_ctor(uint32_t tag, uint32_t num_objs, size_t scalar_sz);
+/* An object of `size` bytes, its header included, that one reference owns. */
+lungo_obj lungo_alloc_object(size_t size, uint8_t tag, uint8_t other);
+/* Ends the process: Lean has no constructor object of this tag and size. */
+LUNGO_NORETURN void lungo_panic_constructor(uint32_t tag, uint32_t num_objs, size_t scalar_sz);
+LUNGO_INLINE lungo_obj lungo_alloc_ctor(uint32_t tag, uint32_t num_objs, size_t scalar_sz) {
+    if (LUNGO_UNLIKELY(tag > LUNGO_MAX_CTOR_TAG || num_objs >= 256 || scalar_sz >= 1024))
+        lungo_panic_constructor(tag, num_objs, scalar_sz);
+    return lungo_alloc_object(sizeof(lungo_object) + num_objs * sizeof(lungo_obj) + scalar_sz, (uint8_t)tag,
+                              (uint8_t)num_objs);
+}
 
 /* Closures. `fun` takes `arity` object arguments, or for arities above 16 a pointer to them. */
 lungo_obj lungo_alloc_closure(void *fun, uint32_t arity, uint32_t num_fixed);
@@ -224,11 +233,44 @@ lungo_obj lungo_apply_m(lungo_obj f, size_t n, const lungo_obj *args);
 /* Numbers of a fixed width where an object is expected. Such a value is a scalar if a pointer has
    room for it and an object otherwise, so check lungo_is_scalar before counting its references,
    as lungo_inc and lungo_dec do, and read it with these functions alone. */
-lungo_obj lungo_box_uint32(uint32_t v);
-lungo_obj lungo_box_uint64(uint64_t v);
-lungo_obj lungo_box_usize(size_t v);
-lungo_obj lungo_box_float(double v);
-lungo_obj lungo_box_float32(float v);
+lungo_obj lungo_uint32_object(uint32_t v);
+lungo_obj lungo_uint64_object(uint64_t v);
+lungo_obj lungo_usize_object(size_t v);
+lungo_obj lungo_float_object(double v);
+lungo_obj lungo_float32_object(float v);
+LUNGO_INLINE lungo_obj lungo_box_uint32(uint32_t v) {
+#if UINTPTR_MAX == 0xffffffffu
+    return lungo_uint32_object(v);
+#else
+    return lungo_box(v);
+#endif
+}
+LUNGO_INLINE lungo_obj lungo_box_uint64(uint64_t v) {
+    return LUNGO_LIKELY(v <= SIZE_MAX >> 1) ? lungo_box((size_t)v) : lungo_uint64_object(v);
+}
+LUNGO_INLINE lungo_obj lungo_box_usize(size_t v) {
+    return LUNGO_LIKELY(v <= SIZE_MAX >> 1) ? lungo_box(v) : lungo_usize_object(v);
+}
+LUNGO_INLINE lungo_obj lungo_box_float(double v) {
+#if UINTPTR_MAX != 0xffffffffu
+    /* A float whose two highest bits of the exponent differ is a scalar of all its bits but the
+       second of them. */
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    if (LUNGO_LIKELY(((bits >> 62 ^ bits >> 61) & 1) != 0))
+        return lungo_box((size_t)(bits >> 62 << 61 | (bits & (((uint64_t)1 << 61) - 1))));
+#endif
+    return lungo_float_object(v);
+}
+LUNGO_INLINE lungo_obj lungo_box_float32(float v) {
+#if UINTPTR_MAX == 0xffffffffu
+    return lungo_float32_object(v);
+#else
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    return lungo_box(bits);
+#endif
+}
 LUNGO_INLINE uint32_t lungo_unbox_uint32(lungo_obj o) {
 #if UINTPTR_MAX == 0xffffffffu
     return lungo_ctor_get_uint32(o, 0);
@@ -245,7 +287,7 @@ LUNGO_INLINE size_t lungo_unbox_usize(lungo_obj o) {
 LUNGO_INLINE double lungo_unbox_float(lungo_obj o) {
 #if UINTPTR_MAX != 0xffffffffu
     if (lungo_is_scalar(o)) {
-        /* All bits but the second of the exponent, which is the opposite of the first. */
+        /* The bit left out is the opposite of the one before it. */
         uint64_t s = (uint64_t)lungo_unbox(o);
         uint64_t bits = (s >> 61 << 62) | ((~s >> 61 & 1) << 61) | (s & (((uint64_t)1 << 61) - 1));
         double v;
@@ -267,7 +309,6 @@ LUNGO_INLINE float lungo_unbox_float32(lungo_obj o) {
 
 /* Literals. */
 lungo_obj lungo_mk_string_unchecked(const uint8_t *bytes, size_t size, size_t len);
-lungo_obj lungo_usize_to_nat(size_t n);
 lungo_obj lungo_cstr_to_nat(const char *digits);
 
 void lungo_mark_persistent(lungo_obj o);
@@ -1441,6 +1482,701 @@ lungo_obj lungo_lean_uv_udp_set_ttl_until_4_33_1(lungo_obj a0 /* borrowed */, ui
 lungo_obj lungo_lean_uv_udp_wait_readable_until_4_33_1(lungo_obj a0 /* borrowed */);
 lungo_obj lungo_lean_uv_uptime_until_4_33_1(void);
 /* END GENERATED: runtime primitives */
+
+/* ------------------------------------------------------------------------------------------ */
+/* Primitives inline                                                                           */
+/* ------------------------------------------------------------------------------------------ */
+
+/* The primitives a program runs most, where they take a few instructions: `lungo_inline_<name>`
+   computes what the runtime's `lungo_<name>` does, and calls it for every case that takes more.
+   Generated programs call the inline function of a primitive that has one. The conformance
+   runner compares each of them with the runtime's (TEST0441 to TEST0443). */
+
+#define LUNGO_MAX_SMALL_NAT (SIZE_MAX >> 1)
+#define LUNGO_SIZE_BITS (sizeof(size_t) * 8)
+
+LUNGO_INLINE bool lungo_both_scalar(lungo_obj a, lungo_obj b) {
+    return LUNGO_LIKELY(((uintptr_t)a & (uintptr_t)b & 1) != 0);
+}
+
+/* The product of two words, if it is a small number. */
+LUNGO_INLINE bool lungo_small_product(size_t a, size_t b, size_t *r) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    *r = a * b;
+    return (a | b) >> (LUNGO_SIZE_BITS / 2) == 0 && *r <= LUNGO_MAX_SMALL_NAT;
+#else
+    return !__builtin_mul_overflow(a, b, r) && *r <= LUNGO_MAX_SMALL_NAT;
+#endif
+}
+
+/* The value of a scalar `Int`, and whether an integer is one. */
+LUNGO_INLINE int64_t lungo_int_value(lungo_obj a) {
+#if UINTPTR_MAX == 0xffffffffu
+    return (int32_t)(uintptr_t)a >> 1;
+#else
+    return (int32_t)(uint32_t)lungo_unbox(a);
+#endif
+}
+LUNGO_INLINE bool lungo_is_small_int(int64_t n) {
+#if UINTPTR_MAX == 0xffffffffu
+    return n >= -((int64_t)1 << 30) && n < (int64_t)1 << 30;
+#else
+    return n == (int32_t)n;
+#endif
+}
+LUNGO_INLINE lungo_obj lungo_box_int(int64_t n) { return lungo_box((uint32_t)(int32_t)n); }
+
+/* `Nat`. */
+LUNGO_INLINE lungo_obj lungo_word_to_nat(uint64_t n) {
+    return LUNGO_LIKELY(n <= LUNGO_MAX_SMALL_NAT) ? lungo_box((size_t)n) : lungo_lean_uint64_to_nat(n);
+}
+LUNGO_INLINE lungo_obj lungo_usize_to_nat(size_t n) { return lungo_word_to_nat(n); }
+LUNGO_INLINE lungo_obj lungo_inline_lean_nat_add(lungo_obj a, lungo_obj b) {
+    if (lungo_both_scalar(a, b)) {
+        size_t n = lungo_unbox(a) + lungo_unbox(b);
+        if (LUNGO_LIKELY(n <= LUNGO_MAX_SMALL_NAT)) return lungo_box(n);
+    }
+    return lungo_lean_nat_add(a, b);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_nat_sub(lungo_obj a, lungo_obj b) {
+    if (lungo_both_scalar(a, b)) {
+        size_t x = lungo_unbox(a), y = lungo_unbox(b);
+        return lungo_box(x < y ? 0 : x - y);
+    }
+    return lungo_lean_nat_sub(a, b);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_nat_mul(lungo_obj a, lungo_obj b) {
+    size_t n;
+    if (lungo_both_scalar(a, b) && LUNGO_LIKELY(lungo_small_product(lungo_unbox(a), lungo_unbox(b), &n)))
+        return lungo_box(n);
+    return lungo_lean_nat_mul(a, b);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_nat_div(lungo_obj a, lungo_obj b) {
+    if (lungo_both_scalar(a, b)) {
+        size_t y = lungo_unbox(b);
+        return lungo_box(y == 0 ? 0 : lungo_unbox(a) / y);
+    }
+    return lungo_lean_nat_div(a, b);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_nat_mod(lungo_obj a, lungo_obj b) {
+    if (lungo_both_scalar(a, b)) {
+        size_t y = lungo_unbox(b);
+        return y == 0 ? a : lungo_box(lungo_unbox(a) % y);
+    }
+    return lungo_lean_nat_mod(a, b);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_nat_land(lungo_obj a, lungo_obj b) {
+    return lungo_both_scalar(a, b) ? (lungo_obj)((uintptr_t)a & (uintptr_t)b) : lungo_lean_nat_land(a, b);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_nat_lor(lungo_obj a, lungo_obj b) {
+    return lungo_both_scalar(a, b) ? (lungo_obj)((uintptr_t)a | (uintptr_t)b) : lungo_lean_nat_lor(a, b);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_nat_lxor(lungo_obj a, lungo_obj b) {
+    return lungo_both_scalar(a, b) ? lungo_box(lungo_unbox(a) ^ lungo_unbox(b)) : lungo_lean_nat_lxor(a, b);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_nat_shiftr(lungo_obj a, lungo_obj b) {
+    if (lungo_both_scalar(a, b)) {
+        size_t y = lungo_unbox(b);
+        return lungo_box(y < LUNGO_SIZE_BITS ? lungo_unbox(a) >> y : 0);
+    }
+    return lungo_lean_nat_shiftr(a, b);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_nat_dec_eq(lungo_obj a, lungo_obj b) {
+    return lungo_both_scalar(a, b) ? a == b : lungo_lean_nat_dec_eq(a, b);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_nat_dec_le(lungo_obj a, lungo_obj b) {
+    return lungo_both_scalar(a, b) ? (uintptr_t)a <= (uintptr_t)b : lungo_lean_nat_dec_le(a, b);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_nat_dec_lt(lungo_obj a, lungo_obj b) {
+    return lungo_both_scalar(a, b) ? (uintptr_t)a < (uintptr_t)b : lungo_lean_nat_dec_lt(a, b);
+}
+
+/* `Int`. */
+LUNGO_INLINE lungo_obj lungo_inline_lean_int_add(lungo_obj a, lungo_obj b) {
+    if (lungo_both_scalar(a, b)) {
+        int64_t x = lungo_int_value(a), y = lungo_int_value(b), n = x + y;
+        if (LUNGO_LIKELY(lungo_is_small_int(n))) return lungo_box_int(n);
+    }
+    return lungo_lean_int_add(a, b);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_int_sub(lungo_obj a, lungo_obj b) {
+    if (lungo_both_scalar(a, b)) {
+        int64_t x = lungo_int_value(a), y = lungo_int_value(b), n = x - y;
+        if (LUNGO_LIKELY(lungo_is_small_int(n))) return lungo_box_int(n);
+    }
+    return lungo_lean_int_sub(a, b);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_int_mul(lungo_obj a, lungo_obj b) {
+    if (lungo_both_scalar(a, b)) {
+        int64_t x = lungo_int_value(a), y = lungo_int_value(b), n = x * y;
+        if (LUNGO_LIKELY(lungo_is_small_int(n))) return lungo_box_int(n);
+    }
+    return lungo_lean_int_mul(a, b);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_int_div(lungo_obj a, lungo_obj b) {
+    if (lungo_both_scalar(a, b)) {
+        int64_t x = lungo_int_value(a), y = lungo_int_value(b), n = y == 0 ? 0 : x / y;
+        if (LUNGO_LIKELY(lungo_is_small_int(n))) return lungo_box_int(n);
+    }
+    return lungo_lean_int_div(a, b);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_int_mod(lungo_obj a, lungo_obj b) {
+    if (lungo_both_scalar(a, b)) {
+        int64_t x = lungo_int_value(a), y = lungo_int_value(b), n = y == 0 ? x : x % y;
+        if (LUNGO_LIKELY(lungo_is_small_int(n))) return lungo_box_int(n);
+    }
+    return lungo_lean_int_mod(a, b);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_int_ediv(lungo_obj a, lungo_obj b) {
+    if (lungo_both_scalar(a, b)) {
+        int64_t x = lungo_int_value(a), y = lungo_int_value(b), n = y == 0 ? 0 : x / y - (x % y < 0 ? (y > 0 ? 1 : -1) : 0);
+        if (LUNGO_LIKELY(lungo_is_small_int(n))) return lungo_box_int(n);
+    }
+    return lungo_lean_int_ediv(a, b);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_int_emod(lungo_obj a, lungo_obj b) {
+    if (lungo_both_scalar(a, b)) {
+        int64_t x = lungo_int_value(a), y = lungo_int_value(b), n = y == 0 ? x : x % y + (x % y < 0 ? (y > 0 ? y : -y) : 0);
+        if (LUNGO_LIKELY(lungo_is_small_int(n))) return lungo_box_int(n);
+    }
+    return lungo_lean_int_emod(a, b);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_int_dec_eq(lungo_obj a, lungo_obj b) {
+    return lungo_both_scalar(a, b) ? a == b : lungo_lean_int_dec_eq(a, b);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_int_dec_le(lungo_obj a, lungo_obj b) {
+    return lungo_both_scalar(a, b) ? lungo_int_value(a) <= lungo_int_value(b) : lungo_lean_int_dec_le(a, b);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_int_dec_lt(lungo_obj a, lungo_obj b) {
+    return lungo_both_scalar(a, b) ? lungo_int_value(a) < lungo_int_value(b) : lungo_lean_int_dec_lt(a, b);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_int_dec_nonneg(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? lungo_int_value(a) >= 0 : lungo_lean_int_dec_nonneg(a);
+}
+
+/* Fixed-width integers, which are passed as the unsigned type of their width. A signed one is read
+   through the signed type; dividing it by -1 negates, as the quotient of the least has no room. */
+/* `UInt8`. */
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_add(uint8_t a, uint8_t b) { return (uint8_t)(a + b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_sub(uint8_t a, uint8_t b) { return (uint8_t)(a - b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_mul(uint8_t a, uint8_t b) { return (uint8_t)(a * b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_div(uint8_t a, uint8_t b) { return b == 0 ? 0 : (uint8_t)(a / b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_mod(uint8_t a, uint8_t b) { return b == 0 ? a : (uint8_t)(a % b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_land(uint8_t a, uint8_t b) { return (uint8_t)(a & b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_lor(uint8_t a, uint8_t b) { return (uint8_t)(a | b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_xor(uint8_t a, uint8_t b) { return (uint8_t)(a ^ b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_shift_left(uint8_t a, uint8_t b) { return (uint8_t)(a << (b & 7)); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_shift_right(uint8_t a, uint8_t b) { return (uint8_t)(a >> (b & 7)); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_complement(uint8_t a) { return (uint8_t)(~a); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_neg(uint8_t a) { return (uint8_t)(0 - a); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_dec_eq(uint8_t a, uint8_t b) { return a == b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_dec_lt(uint8_t a, uint8_t b) { return a < b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_dec_le(uint8_t a, uint8_t b) { return a <= b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint8_of_nat(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (uint8_t)lungo_unbox(a) : lungo_lean_uint8_of_nat(a);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_bool_to_uint8(uint8_t a) { return a; }
+LUNGO_INLINE double lungo_inline_lean_uint8_to_float(uint8_t a) { return (double)a; }
+LUNGO_INLINE float lungo_inline_lean_uint8_to_float32(uint8_t a) { return (float)a; }
+LUNGO_INLINE lungo_obj lungo_inline_lean_uint8_to_nat(uint8_t a) { return lungo_box(a); }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint8_to_uint16(uint8_t a) { return (uint16_t)a; }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint8_to_uint32(uint8_t a) { return (uint32_t)a; }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint8_to_uint64(uint8_t a) { return (uint64_t)a; }
+LUNGO_INLINE size_t lungo_inline_lean_uint8_to_usize(uint8_t a) { return (size_t)a; }
+/* `UInt16`. */
+LUNGO_INLINE uint16_t lungo_inline_lean_uint16_add(uint16_t a, uint16_t b) { return (uint16_t)(a + b); }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint16_sub(uint16_t a, uint16_t b) { return (uint16_t)(a - b); }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint16_mul(uint16_t a, uint16_t b) { return (uint16_t)((uint32_t)a * b); }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint16_div(uint16_t a, uint16_t b) { return b == 0 ? 0 : (uint16_t)(a / b); }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint16_mod(uint16_t a, uint16_t b) { return b == 0 ? a : (uint16_t)(a % b); }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint16_land(uint16_t a, uint16_t b) { return (uint16_t)(a & b); }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint16_lor(uint16_t a, uint16_t b) { return (uint16_t)(a | b); }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint16_xor(uint16_t a, uint16_t b) { return (uint16_t)(a ^ b); }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint16_shift_left(uint16_t a, uint16_t b) { return (uint16_t)(a << (b & 15)); }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint16_shift_right(uint16_t a, uint16_t b) { return (uint16_t)(a >> (b & 15)); }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint16_complement(uint16_t a) { return (uint16_t)(~a); }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint16_neg(uint16_t a) { return (uint16_t)(0 - a); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint16_dec_eq(uint16_t a, uint16_t b) { return a == b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint16_dec_lt(uint16_t a, uint16_t b) { return a < b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint16_dec_le(uint16_t a, uint16_t b) { return a <= b; }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint16_of_nat(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (uint16_t)lungo_unbox(a) : lungo_lean_uint16_of_nat(a);
+}
+LUNGO_INLINE uint16_t lungo_inline_lean_bool_to_uint16(uint8_t a) { return a; }
+LUNGO_INLINE double lungo_inline_lean_uint16_to_float(uint16_t a) { return (double)a; }
+LUNGO_INLINE float lungo_inline_lean_uint16_to_float32(uint16_t a) { return (float)a; }
+LUNGO_INLINE lungo_obj lungo_inline_lean_uint16_to_nat(uint16_t a) { return lungo_box(a); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint16_to_uint8(uint16_t a) { return (uint8_t)a; }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint16_to_uint32(uint16_t a) { return (uint32_t)a; }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint16_to_uint64(uint16_t a) { return (uint64_t)a; }
+LUNGO_INLINE size_t lungo_inline_lean_uint16_to_usize(uint16_t a) { return (size_t)a; }
+/* `UInt32`. */
+LUNGO_INLINE uint32_t lungo_inline_lean_uint32_add(uint32_t a, uint32_t b) { return a + b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint32_sub(uint32_t a, uint32_t b) { return a - b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint32_mul(uint32_t a, uint32_t b) { return a * b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint32_div(uint32_t a, uint32_t b) { return b == 0 ? 0 : a / b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint32_mod(uint32_t a, uint32_t b) { return b == 0 ? a : a % b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint32_land(uint32_t a, uint32_t b) { return a & b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint32_lor(uint32_t a, uint32_t b) { return a | b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint32_xor(uint32_t a, uint32_t b) { return a ^ b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint32_shift_left(uint32_t a, uint32_t b) { return a << (b & 31); }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint32_shift_right(uint32_t a, uint32_t b) { return a >> (b & 31); }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint32_complement(uint32_t a) { return ~a; }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint32_neg(uint32_t a) { return 0 - a; }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint32_dec_eq(uint32_t a, uint32_t b) { return a == b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint32_dec_lt(uint32_t a, uint32_t b) { return a < b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint32_dec_le(uint32_t a, uint32_t b) { return a <= b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint32_of_nat(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (uint32_t)lungo_unbox(a) : lungo_lean_uint32_of_nat(a);
+}
+LUNGO_INLINE uint32_t lungo_inline_lean_bool_to_uint32(uint8_t a) { return a; }
+LUNGO_INLINE double lungo_inline_lean_uint32_to_float(uint32_t a) { return (double)a; }
+LUNGO_INLINE float lungo_inline_lean_uint32_to_float32(uint32_t a) { return (float)a; }
+LUNGO_INLINE lungo_obj lungo_inline_lean_uint32_to_nat(uint32_t a) { return lungo_word_to_nat(a); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint32_to_uint8(uint32_t a) { return (uint8_t)a; }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint32_to_uint16(uint32_t a) { return (uint16_t)a; }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint32_to_uint64(uint32_t a) { return (uint64_t)a; }
+LUNGO_INLINE size_t lungo_inline_lean_uint32_to_usize(uint32_t a) { return (size_t)a; }
+/* `UInt64`. */
+LUNGO_INLINE uint64_t lungo_inline_lean_uint64_add(uint64_t a, uint64_t b) { return a + b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint64_sub(uint64_t a, uint64_t b) { return a - b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint64_mul(uint64_t a, uint64_t b) { return a * b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint64_div(uint64_t a, uint64_t b) { return b == 0 ? 0 : a / b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint64_mod(uint64_t a, uint64_t b) { return b == 0 ? a : a % b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint64_land(uint64_t a, uint64_t b) { return a & b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint64_lor(uint64_t a, uint64_t b) { return a | b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint64_xor(uint64_t a, uint64_t b) { return a ^ b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint64_shift_left(uint64_t a, uint64_t b) { return a << (b & 63); }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint64_shift_right(uint64_t a, uint64_t b) { return a >> (b & 63); }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint64_complement(uint64_t a) { return ~a; }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint64_neg(uint64_t a) { return 0 - a; }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint64_dec_eq(uint64_t a, uint64_t b) { return a == b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint64_dec_lt(uint64_t a, uint64_t b) { return a < b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint64_dec_le(uint64_t a, uint64_t b) { return a <= b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_uint64_of_nat(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (uint64_t)lungo_unbox(a) : lungo_lean_uint64_of_nat(a);
+}
+LUNGO_INLINE uint64_t lungo_inline_lean_bool_to_uint64(uint8_t a) { return a; }
+LUNGO_INLINE double lungo_inline_lean_uint64_to_float(uint64_t a) { return (double)a; }
+LUNGO_INLINE float lungo_inline_lean_uint64_to_float32(uint64_t a) { return (float)a; }
+LUNGO_INLINE lungo_obj lungo_inline_lean_uint64_to_nat(uint64_t a) { return lungo_word_to_nat(a); }
+LUNGO_INLINE uint8_t lungo_inline_lean_uint64_to_uint8(uint64_t a) { return (uint8_t)a; }
+LUNGO_INLINE uint16_t lungo_inline_lean_uint64_to_uint16(uint64_t a) { return (uint16_t)a; }
+LUNGO_INLINE uint32_t lungo_inline_lean_uint64_to_uint32(uint64_t a) { return (uint32_t)a; }
+LUNGO_INLINE size_t lungo_inline_lean_uint64_to_usize(uint64_t a) { return (size_t)a; }
+/* `USize`. */
+LUNGO_INLINE size_t lungo_inline_lean_usize_add(size_t a, size_t b) { return a + b; }
+LUNGO_INLINE size_t lungo_inline_lean_usize_sub(size_t a, size_t b) { return a - b; }
+LUNGO_INLINE size_t lungo_inline_lean_usize_mul(size_t a, size_t b) { return a * b; }
+LUNGO_INLINE size_t lungo_inline_lean_usize_div(size_t a, size_t b) { return b == 0 ? 0 : a / b; }
+LUNGO_INLINE size_t lungo_inline_lean_usize_mod(size_t a, size_t b) { return b == 0 ? a : a % b; }
+LUNGO_INLINE size_t lungo_inline_lean_usize_land(size_t a, size_t b) { return a & b; }
+LUNGO_INLINE size_t lungo_inline_lean_usize_lor(size_t a, size_t b) { return a | b; }
+LUNGO_INLINE size_t lungo_inline_lean_usize_xor(size_t a, size_t b) { return a ^ b; }
+LUNGO_INLINE size_t lungo_inline_lean_usize_shift_left(size_t a, size_t b) { return a << (b & (LUNGO_SIZE_BITS - 1)); }
+LUNGO_INLINE size_t lungo_inline_lean_usize_shift_right(size_t a, size_t b) { return a >> (b & (LUNGO_SIZE_BITS - 1)); }
+LUNGO_INLINE size_t lungo_inline_lean_usize_complement(size_t a) { return ~a; }
+LUNGO_INLINE size_t lungo_inline_lean_usize_neg(size_t a) { return 0 - a; }
+LUNGO_INLINE uint8_t lungo_inline_lean_usize_dec_eq(size_t a, size_t b) { return a == b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_usize_dec_lt(size_t a, size_t b) { return a < b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_usize_dec_le(size_t a, size_t b) { return a <= b; }
+LUNGO_INLINE size_t lungo_inline_lean_usize_of_nat(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (size_t)lungo_unbox(a) : lungo_lean_usize_of_nat(a);
+}
+LUNGO_INLINE size_t lungo_inline_lean_bool_to_usize(uint8_t a) { return a; }
+LUNGO_INLINE double lungo_inline_lean_usize_to_float(size_t a) { return (double)a; }
+LUNGO_INLINE float lungo_inline_lean_usize_to_float32(size_t a) { return (float)a; }
+LUNGO_INLINE lungo_obj lungo_inline_lean_usize_to_nat(size_t a) { return lungo_usize_to_nat(a); }
+LUNGO_INLINE uint8_t lungo_inline_lean_usize_to_uint8(size_t a) { return (uint8_t)a; }
+LUNGO_INLINE uint16_t lungo_inline_lean_usize_to_uint16(size_t a) { return (uint16_t)a; }
+LUNGO_INLINE uint32_t lungo_inline_lean_usize_to_uint32(size_t a) { return (uint32_t)a; }
+LUNGO_INLINE uint64_t lungo_inline_lean_usize_to_uint64(size_t a) { return (uint64_t)a; }
+/* `Int8`. */
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_add(uint8_t a, uint8_t b) { return (uint8_t)(a + b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_sub(uint8_t a, uint8_t b) { return (uint8_t)(a - b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_mul(uint8_t a, uint8_t b) { return (uint8_t)(a * b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_div(uint8_t a, uint8_t b) {
+    return b == 0 ? 0 : (int8_t)b == -1 ? (uint8_t)(0 - a) : (uint8_t)((int8_t)a / (int8_t)b);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_mod(uint8_t a, uint8_t b) {
+    return b == 0 ? a : (int8_t)b == -1 ? 0 : (uint8_t)((int8_t)a % (int8_t)b);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_land(uint8_t a, uint8_t b) { return (uint8_t)(a & b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_lor(uint8_t a, uint8_t b) { return (uint8_t)(a | b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_xor(uint8_t a, uint8_t b) { return (uint8_t)(a ^ b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_shift_left(uint8_t a, uint8_t b) { return (uint8_t)(a << (b & 7)); }
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_shift_right(uint8_t a, uint8_t b) {
+    return (uint8_t)((int8_t)a >> (b & 7));
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_complement(uint8_t a) { return (uint8_t)(~a); }
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_neg(uint8_t a) { return (uint8_t)(0 - a); }
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_abs(uint8_t a) { return (int8_t)a < 0 ? (uint8_t)(0 - a) : a; }
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_dec_eq(uint8_t a, uint8_t b) { return a == b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_dec_lt(uint8_t a, uint8_t b) { return (int8_t)a < (int8_t)b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_dec_le(uint8_t a, uint8_t b) { return (int8_t)a <= (int8_t)b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_of_nat(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (uint8_t)lungo_unbox(a) : lungo_lean_int8_of_nat(a);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_bool_to_int8(uint8_t a) { return a; }
+LUNGO_INLINE double lungo_inline_lean_int8_to_float(uint8_t a) { return (double)(int8_t)a; }
+LUNGO_INLINE float lungo_inline_lean_int8_to_float32(uint8_t a) { return (float)(int8_t)a; }
+LUNGO_INLINE uint8_t lungo_inline_lean_int8_of_int(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (uint8_t)lungo_int_value(a) : lungo_lean_int8_of_int(a);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_int8_to_int(uint8_t a) { return lungo_box_int((int8_t)a); }
+LUNGO_INLINE uint16_t lungo_inline_lean_int8_to_int16(uint8_t a) { return (uint16_t)(int16_t)(int8_t)a; }
+LUNGO_INLINE uint32_t lungo_inline_lean_int8_to_int32(uint8_t a) { return (uint32_t)(int32_t)(int8_t)a; }
+LUNGO_INLINE uint64_t lungo_inline_lean_int8_to_int64(uint8_t a) { return (uint64_t)(int64_t)(int8_t)a; }
+LUNGO_INLINE size_t lungo_inline_lean_int8_to_isize(uint8_t a) { return (size_t)(ptrdiff_t)(int8_t)a; }
+/* `Int16`. */
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_add(uint16_t a, uint16_t b) { return (uint16_t)(a + b); }
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_sub(uint16_t a, uint16_t b) { return (uint16_t)(a - b); }
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_mul(uint16_t a, uint16_t b) { return (uint16_t)((uint32_t)a * b); }
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_div(uint16_t a, uint16_t b) {
+    return b == 0 ? 0 : (int16_t)b == -1 ? (uint16_t)(0 - a) : (uint16_t)((int16_t)a / (int16_t)b);
+}
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_mod(uint16_t a, uint16_t b) {
+    return b == 0 ? a : (int16_t)b == -1 ? 0 : (uint16_t)((int16_t)a % (int16_t)b);
+}
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_land(uint16_t a, uint16_t b) { return (uint16_t)(a & b); }
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_lor(uint16_t a, uint16_t b) { return (uint16_t)(a | b); }
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_xor(uint16_t a, uint16_t b) { return (uint16_t)(a ^ b); }
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_shift_left(uint16_t a, uint16_t b) { return (uint16_t)(a << (b & 15)); }
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_shift_right(uint16_t a, uint16_t b) {
+    return (uint16_t)((int16_t)a >> (b & 15));
+}
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_complement(uint16_t a) { return (uint16_t)(~a); }
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_neg(uint16_t a) { return (uint16_t)(0 - a); }
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_abs(uint16_t a) { return (int16_t)a < 0 ? (uint16_t)(0 - a) : a; }
+LUNGO_INLINE uint8_t lungo_inline_lean_int16_dec_eq(uint16_t a, uint16_t b) { return a == b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_int16_dec_lt(uint16_t a, uint16_t b) { return (int16_t)a < (int16_t)b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_int16_dec_le(uint16_t a, uint16_t b) { return (int16_t)a <= (int16_t)b; }
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_of_nat(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (uint16_t)lungo_unbox(a) : lungo_lean_int16_of_nat(a);
+}
+LUNGO_INLINE uint16_t lungo_inline_lean_bool_to_int16(uint8_t a) { return a; }
+LUNGO_INLINE double lungo_inline_lean_int16_to_float(uint16_t a) { return (double)(int16_t)a; }
+LUNGO_INLINE float lungo_inline_lean_int16_to_float32(uint16_t a) { return (float)(int16_t)a; }
+LUNGO_INLINE uint16_t lungo_inline_lean_int16_of_int(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (uint16_t)lungo_int_value(a) : lungo_lean_int16_of_int(a);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_int16_to_int(uint16_t a) { return lungo_box_int((int16_t)a); }
+LUNGO_INLINE uint8_t lungo_inline_lean_int16_to_int8(uint16_t a) { return (uint8_t)(int8_t)(int16_t)a; }
+LUNGO_INLINE uint32_t lungo_inline_lean_int16_to_int32(uint16_t a) { return (uint32_t)(int32_t)(int16_t)a; }
+LUNGO_INLINE uint64_t lungo_inline_lean_int16_to_int64(uint16_t a) { return (uint64_t)(int64_t)(int16_t)a; }
+LUNGO_INLINE size_t lungo_inline_lean_int16_to_isize(uint16_t a) { return (size_t)(ptrdiff_t)(int16_t)a; }
+/* `Int32`. */
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_add(uint32_t a, uint32_t b) { return a + b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_sub(uint32_t a, uint32_t b) { return a - b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_mul(uint32_t a, uint32_t b) { return a * b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_div(uint32_t a, uint32_t b) {
+    return b == 0 ? 0 : (int32_t)b == -1 ? 0 - a : (uint32_t)((int32_t)a / (int32_t)b);
+}
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_mod(uint32_t a, uint32_t b) {
+    return b == 0 ? a : (int32_t)b == -1 ? 0 : (uint32_t)((int32_t)a % (int32_t)b);
+}
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_land(uint32_t a, uint32_t b) { return a & b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_lor(uint32_t a, uint32_t b) { return a | b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_xor(uint32_t a, uint32_t b) { return a ^ b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_shift_left(uint32_t a, uint32_t b) { return a << (b & 31); }
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_shift_right(uint32_t a, uint32_t b) {
+    return (uint32_t)((int32_t)a >> (b & 31));
+}
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_complement(uint32_t a) { return ~a; }
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_neg(uint32_t a) { return 0 - a; }
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_abs(uint32_t a) { return (int32_t)a < 0 ? 0 - a : a; }
+LUNGO_INLINE uint8_t lungo_inline_lean_int32_dec_eq(uint32_t a, uint32_t b) { return a == b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_int32_dec_lt(uint32_t a, uint32_t b) { return (int32_t)a < (int32_t)b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_int32_dec_le(uint32_t a, uint32_t b) { return (int32_t)a <= (int32_t)b; }
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_of_nat(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (uint32_t)lungo_unbox(a) : lungo_lean_int32_of_nat(a);
+}
+LUNGO_INLINE uint32_t lungo_inline_lean_bool_to_int32(uint8_t a) { return a; }
+LUNGO_INLINE double lungo_inline_lean_int32_to_float(uint32_t a) { return (double)(int32_t)a; }
+LUNGO_INLINE float lungo_inline_lean_int32_to_float32(uint32_t a) { return (float)(int32_t)a; }
+LUNGO_INLINE uint32_t lungo_inline_lean_int32_of_int(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (uint32_t)lungo_int_value(a) : lungo_lean_int32_of_int(a);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_int32_to_int(uint32_t a) {
+    return LUNGO_LIKELY(lungo_is_small_int((int32_t)a)) ? lungo_box_int((int32_t)a) : lungo_lean_int32_to_int(a);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_int32_to_int8(uint32_t a) { return (uint8_t)(int8_t)(int32_t)a; }
+LUNGO_INLINE uint16_t lungo_inline_lean_int32_to_int16(uint32_t a) { return (uint16_t)(int16_t)(int32_t)a; }
+LUNGO_INLINE uint64_t lungo_inline_lean_int32_to_int64(uint32_t a) { return (uint64_t)(int64_t)(int32_t)a; }
+LUNGO_INLINE size_t lungo_inline_lean_int32_to_isize(uint32_t a) { return (size_t)(ptrdiff_t)(int32_t)a; }
+/* `Int64`. */
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_add(uint64_t a, uint64_t b) { return a + b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_sub(uint64_t a, uint64_t b) { return a - b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_mul(uint64_t a, uint64_t b) { return a * b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_div(uint64_t a, uint64_t b) {
+    return b == 0 ? 0 : (int64_t)b == -1 ? 0 - a : (uint64_t)((int64_t)a / (int64_t)b);
+}
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_mod(uint64_t a, uint64_t b) {
+    return b == 0 ? a : (int64_t)b == -1 ? 0 : (uint64_t)((int64_t)a % (int64_t)b);
+}
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_land(uint64_t a, uint64_t b) { return a & b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_lor(uint64_t a, uint64_t b) { return a | b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_xor(uint64_t a, uint64_t b) { return a ^ b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_shift_left(uint64_t a, uint64_t b) { return a << (b & 63); }
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_shift_right(uint64_t a, uint64_t b) {
+    return (uint64_t)((int64_t)a >> (b & 63));
+}
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_complement(uint64_t a) { return ~a; }
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_neg(uint64_t a) { return 0 - a; }
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_abs(uint64_t a) { return (int64_t)a < 0 ? 0 - a : a; }
+LUNGO_INLINE uint8_t lungo_inline_lean_int64_dec_eq(uint64_t a, uint64_t b) { return a == b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_int64_dec_lt(uint64_t a, uint64_t b) { return (int64_t)a < (int64_t)b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_int64_dec_le(uint64_t a, uint64_t b) { return (int64_t)a <= (int64_t)b; }
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_of_nat(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (uint64_t)lungo_unbox(a) : lungo_lean_int64_of_nat(a);
+}
+LUNGO_INLINE uint64_t lungo_inline_lean_bool_to_int64(uint8_t a) { return a; }
+LUNGO_INLINE double lungo_inline_lean_int64_to_float(uint64_t a) { return (double)(int64_t)a; }
+LUNGO_INLINE float lungo_inline_lean_int64_to_float32(uint64_t a) { return (float)(int64_t)a; }
+LUNGO_INLINE uint64_t lungo_inline_lean_int64_of_int(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (uint64_t)lungo_int_value(a) : lungo_lean_int64_of_int(a);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_int64_to_int_sint(uint64_t a) {
+    return LUNGO_LIKELY(lungo_is_small_int((int64_t)a)) ? lungo_box_int((int64_t)a) : lungo_lean_int64_to_int_sint(a);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_int64_to_int8(uint64_t a) { return (uint8_t)(int8_t)(int64_t)a; }
+LUNGO_INLINE uint16_t lungo_inline_lean_int64_to_int16(uint64_t a) { return (uint16_t)(int16_t)(int64_t)a; }
+LUNGO_INLINE uint32_t lungo_inline_lean_int64_to_int32(uint64_t a) { return (uint32_t)(int32_t)(int64_t)a; }
+LUNGO_INLINE size_t lungo_inline_lean_int64_to_isize(uint64_t a) { return (size_t)(ptrdiff_t)(int64_t)a; }
+/* `ISize`. */
+LUNGO_INLINE size_t lungo_inline_lean_isize_add(size_t a, size_t b) { return a + b; }
+LUNGO_INLINE size_t lungo_inline_lean_isize_sub(size_t a, size_t b) { return a - b; }
+LUNGO_INLINE size_t lungo_inline_lean_isize_mul(size_t a, size_t b) { return a * b; }
+LUNGO_INLINE size_t lungo_inline_lean_isize_div(size_t a, size_t b) {
+    return b == 0 ? 0 : (ptrdiff_t)b == -1 ? 0 - a : (size_t)((ptrdiff_t)a / (ptrdiff_t)b);
+}
+LUNGO_INLINE size_t lungo_inline_lean_isize_mod(size_t a, size_t b) {
+    return b == 0 ? a : (ptrdiff_t)b == -1 ? 0 : (size_t)((ptrdiff_t)a % (ptrdiff_t)b);
+}
+LUNGO_INLINE size_t lungo_inline_lean_isize_land(size_t a, size_t b) { return a & b; }
+LUNGO_INLINE size_t lungo_inline_lean_isize_lor(size_t a, size_t b) { return a | b; }
+LUNGO_INLINE size_t lungo_inline_lean_isize_xor(size_t a, size_t b) { return a ^ b; }
+LUNGO_INLINE size_t lungo_inline_lean_isize_shift_left(size_t a, size_t b) { return a << (b & (LUNGO_SIZE_BITS - 1)); }
+LUNGO_INLINE size_t lungo_inline_lean_isize_shift_right(size_t a, size_t b) {
+    return (size_t)((ptrdiff_t)a >> (b & (LUNGO_SIZE_BITS - 1)));
+}
+LUNGO_INLINE size_t lungo_inline_lean_isize_complement(size_t a) { return ~a; }
+LUNGO_INLINE size_t lungo_inline_lean_isize_neg(size_t a) { return 0 - a; }
+LUNGO_INLINE size_t lungo_inline_lean_isize_abs(size_t a) { return (ptrdiff_t)a < 0 ? 0 - a : a; }
+LUNGO_INLINE uint8_t lungo_inline_lean_isize_dec_eq(size_t a, size_t b) { return a == b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_isize_dec_lt(size_t a, size_t b) { return (ptrdiff_t)a < (ptrdiff_t)b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_isize_dec_le(size_t a, size_t b) { return (ptrdiff_t)a <= (ptrdiff_t)b; }
+LUNGO_INLINE size_t lungo_inline_lean_isize_of_nat(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (size_t)lungo_unbox(a) : lungo_lean_isize_of_nat(a);
+}
+LUNGO_INLINE size_t lungo_inline_lean_bool_to_isize(uint8_t a) { return a; }
+LUNGO_INLINE double lungo_inline_lean_isize_to_float(size_t a) { return (double)(ptrdiff_t)a; }
+LUNGO_INLINE float lungo_inline_lean_isize_to_float32(size_t a) { return (float)(ptrdiff_t)a; }
+LUNGO_INLINE size_t lungo_inline_lean_isize_of_int(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_scalar(a)) ? (size_t)lungo_int_value(a) : lungo_lean_isize_of_int(a);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_isize_to_int(size_t a) {
+    return LUNGO_LIKELY(lungo_is_small_int((ptrdiff_t)a)) ? lungo_box_int((ptrdiff_t)a) : lungo_lean_isize_to_int(a);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_isize_to_int8(size_t a) { return (uint8_t)(int8_t)(ptrdiff_t)a; }
+LUNGO_INLINE uint16_t lungo_inline_lean_isize_to_int16(size_t a) { return (uint16_t)(int16_t)(ptrdiff_t)a; }
+LUNGO_INLINE uint32_t lungo_inline_lean_isize_to_int32(size_t a) { return (uint32_t)(int32_t)(ptrdiff_t)a; }
+LUNGO_INLINE uint64_t lungo_inline_lean_isize_to_int64(size_t a) { return (uint64_t)(int64_t)(ptrdiff_t)a; }
+
+/* Floating point. */
+LUNGO_INLINE double lungo_inline_lean_float_add(double a, double b) { return a + b; }
+LUNGO_INLINE double lungo_inline_lean_float_sub(double a, double b) { return a - b; }
+LUNGO_INLINE double lungo_inline_lean_float_mul(double a, double b) { return a * b; }
+LUNGO_INLINE double lungo_inline_lean_float_div(double a, double b) { return a / b; }
+LUNGO_INLINE double lungo_inline_lean_float_negate(double a) { return -a; }
+LUNGO_INLINE uint8_t lungo_inline_lean_float_beq(double a, double b) { return a == b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_float_decLe(double a, double b) { return a <= b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_float_decLt(double a, double b) { return a < b; }
+LUNGO_INLINE float lungo_inline_lean_float32_add(float a, float b) { return a + b; }
+LUNGO_INLINE float lungo_inline_lean_float32_sub(float a, float b) { return a - b; }
+LUNGO_INLINE float lungo_inline_lean_float32_mul(float a, float b) { return a * b; }
+LUNGO_INLINE float lungo_inline_lean_float32_div(float a, float b) { return a / b; }
+LUNGO_INLINE float lungo_inline_lean_float32_negate(float a) { return -a; }
+LUNGO_INLINE uint8_t lungo_inline_lean_float32_beq(float a, float b) { return a == b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_float32_decLe(float a, float b) { return a <= b; }
+LUNGO_INLINE uint8_t lungo_inline_lean_float32_decLt(float a, float b) { return a < b; }
+LUNGO_INLINE float lungo_inline_lean_float_to_float32(double a) { return (float)a; }
+LUNGO_INLINE double lungo_inline_lean_float32_to_float(float a) { return a; }
+
+/* Arrays, of objects and of bytes or floats, and strings. Where an update cannot be made in
+   place, or an element is not there, the runtime's function does the work. */
+typedef struct lungo_array_object {
+    lungo_object header;
+    size_t size;
+    size_t capacity;
+} lungo_array_object;
+
+LUNGO_INLINE size_t lungo_array_length(lungo_obj a) { return ((lungo_array_object *)a)->size; }
+LUNGO_INLINE bool lungo_array_has_room(lungo_obj a) {
+    return LUNGO_LIKELY(lungo_is_exclusive(a) && lungo_array_length(a) < ((lungo_array_object *)a)->capacity);
+}
+LUNGO_INLINE lungo_obj *lungo_array_data(lungo_obj a) {
+    return (lungo_obj *)((char *)a + sizeof(lungo_array_object));
+}
+LUNGO_INLINE uint8_t *lungo_bytes_data(lungo_obj a) { return (uint8_t *)a + sizeof(lungo_array_object); }
+LUNGO_INLINE bool lungo_is_index(lungo_obj a, lungo_obj i) {
+    return LUNGO_LIKELY(lungo_is_scalar(i) && lungo_unbox(i) < lungo_array_length(a));
+}
+
+LUNGO_INLINE lungo_obj lungo_inline_lean_array_get_size(lungo_obj a) { return lungo_box(lungo_array_length(a)); }
+LUNGO_INLINE size_t lungo_inline_lean_array_size(lungo_obj a) { return lungo_array_length(a); }
+LUNGO_INLINE lungo_obj lungo_inline_lean_array_uget_borrowed(lungo_obj a, size_t i) { return lungo_array_data(a)[i]; }
+LUNGO_INLINE lungo_obj lungo_inline_lean_array_uget(lungo_obj a, size_t i) {
+    lungo_obj v = lungo_array_data(a)[i];
+    lungo_inc(v);
+    return v;
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_array_fget_borrowed(lungo_obj a, lungo_obj i) {
+    return lungo_inline_lean_array_uget_borrowed(a, lungo_unbox(i));
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_array_fget(lungo_obj a, lungo_obj i) {
+    return lungo_inline_lean_array_uget(a, lungo_unbox(i));
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_array_get_borrowed(lungo_obj d, lungo_obj a, lungo_obj i) {
+    return lungo_is_index(a, i) ? lungo_inline_lean_array_fget_borrowed(a, i) : lungo_lean_array_get_borrowed(d, a, i);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_array_get(lungo_obj d, lungo_obj a, lungo_obj i) {
+    return lungo_is_index(a, i) ? lungo_inline_lean_array_fget(a, i) : lungo_lean_array_get(d, a, i);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_array_uset(lungo_obj a, size_t i, lungo_obj v) {
+    if (LUNGO_LIKELY(lungo_is_exclusive(a))) {
+        lungo_obj *slot = lungo_array_data(a) + i, old = *slot;
+        *slot = v;
+        lungo_dec(old);
+        return a;
+    }
+    return lungo_lean_array_uset(a, i, v);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_array_fset(lungo_obj a, lungo_obj i, lungo_obj v) {
+    return lungo_inline_lean_array_uset(a, lungo_unbox(i), v);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_array_set(lungo_obj a, lungo_obj i, lungo_obj v) {
+    return lungo_is_index(a, i) ? lungo_inline_lean_array_fset(a, i, v) : lungo_lean_array_set(a, i, v);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_array_push(lungo_obj a, lungo_obj v) {
+    if (lungo_array_has_room(a)) {
+        lungo_array_data(a)[((lungo_array_object *)a)->size++] = v;
+        return a;
+    }
+    return lungo_lean_array_push(a, v);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_array_fswap(lungo_obj a, lungo_obj i, lungo_obj j) {
+    if (LUNGO_LIKELY(lungo_is_exclusive(a))) {
+        lungo_obj *x = lungo_array_data(a) + lungo_unbox(i), *y = lungo_array_data(a) + lungo_unbox(j), v = *x;
+        *x = *y;
+        *y = v;
+        return a;
+    }
+    return lungo_lean_array_fswap(a, i, j);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_array_swap(lungo_obj a, lungo_obj i, lungo_obj j) {
+    return lungo_is_index(a, i) && lungo_is_index(a, j) ? lungo_inline_lean_array_fswap(a, i, j)
+                                                        : lungo_lean_array_swap(a, i, j);
+}
+
+LUNGO_INLINE lungo_obj lungo_inline_lean_byte_array_size(lungo_obj a) { return lungo_box(lungo_array_length(a)); }
+LUNGO_INLINE uint8_t lungo_inline_lean_byte_array_uget(lungo_obj a, size_t i) {
+    uint8_t v;
+    memcpy(&v, lungo_bytes_data(a) + i * sizeof v, sizeof v);
+    return v;
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_byte_array_fget(lungo_obj a, lungo_obj i) {
+    return lungo_inline_lean_byte_array_uget(a, lungo_unbox(i));
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_byte_array_get(lungo_obj a, lungo_obj i) {
+    return lungo_is_index(a, i) ? lungo_inline_lean_byte_array_fget(a, i) : 0;
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_byte_array_uset(lungo_obj a, size_t i, uint8_t v) {
+    if (LUNGO_UNLIKELY(!lungo_is_exclusive(a))) return lungo_lean_byte_array_uset(a, i, v);
+    memcpy(lungo_bytes_data(a) + i * sizeof v, &v, sizeof v);
+    return a;
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_byte_array_fset(lungo_obj a, lungo_obj i, uint8_t v) {
+    return lungo_inline_lean_byte_array_uset(a, lungo_unbox(i), v);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_byte_array_set(lungo_obj a, lungo_obj i, uint8_t v) {
+    return lungo_is_index(a, i) ? lungo_inline_lean_byte_array_fset(a, i, v) : a;
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_byte_array_push(lungo_obj a, uint8_t v) {
+    if (!lungo_array_has_room(a)) return lungo_lean_byte_array_push(a, v);
+    memcpy(lungo_bytes_data(a) + ((lungo_array_object *)a)->size++ * sizeof v, &v, sizeof v);
+    return a;
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_float_array_size(lungo_obj a) { return lungo_box(lungo_array_length(a)); }
+LUNGO_INLINE double lungo_inline_lean_float_array_uget(lungo_obj a, size_t i) {
+    double v;
+    memcpy(&v, lungo_bytes_data(a) + i * sizeof v, sizeof v);
+    return v;
+}
+LUNGO_INLINE double lungo_inline_lean_float_array_fget(lungo_obj a, lungo_obj i) {
+    return lungo_inline_lean_float_array_uget(a, lungo_unbox(i));
+}
+LUNGO_INLINE double lungo_inline_lean_float_array_get(lungo_obj a, lungo_obj i) {
+    return lungo_is_index(a, i) ? lungo_inline_lean_float_array_fget(a, i) : 0;
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_float_array_uset(lungo_obj a, size_t i, double v) {
+    if (LUNGO_UNLIKELY(!lungo_is_exclusive(a))) return lungo_lean_float_array_uset(a, i, v);
+    memcpy(lungo_bytes_data(a) + i * sizeof v, &v, sizeof v);
+    return a;
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_float_array_fset(lungo_obj a, lungo_obj i, double v) {
+    return lungo_inline_lean_float_array_uset(a, lungo_unbox(i), v);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_float_array_set(lungo_obj a, lungo_obj i, double v) {
+    return lungo_is_index(a, i) ? lungo_inline_lean_float_array_fset(a, i, v) : a;
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_float_array_push(lungo_obj a, double v) {
+    if (!lungo_array_has_room(a)) return lungo_lean_float_array_push(a, v);
+    memcpy(lungo_bytes_data(a) + ((lungo_array_object *)a)->size++ * sizeof v, &v, sizeof v);
+    return a;
+}
+
+LUNGO_INLINE size_t lungo_string_bytes(lungo_obj s) { return ((lungo_string_object *)s)->size - 1; }
+LUNGO_INLINE uint8_t *lungo_string_data(lungo_obj s) { return (uint8_t *)s + sizeof(lungo_string_object); }
+/* The ASCII character at a position, or a byte that is none: in a longer character, at the end,
+   or beyond it. */
+LUNGO_INLINE uint8_t lungo_ascii_at(lungo_obj s, lungo_obj i) {
+    return LUNGO_LIKELY(lungo_is_scalar(i) && lungo_unbox(i) < lungo_string_bytes(s)) ? lungo_string_data(s)[lungo_unbox(i)]
+                                                                                      : 0xff;
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_string_utf8_byte_size(lungo_obj s) { return lungo_box(lungo_string_bytes(s)); }
+LUNGO_INLINE lungo_obj lungo_inline_lean_string_length(lungo_obj s) {
+    return lungo_box(((lungo_string_object *)s)->length);
+}
+LUNGO_INLINE uint8_t lungo_inline_lean_string_utf8_at_end(lungo_obj s, lungo_obj i) {
+    return !lungo_is_scalar(i) || lungo_unbox(i) >= lungo_string_bytes(s);
+}
+LUNGO_INLINE uint32_t lungo_inline_lean_string_utf8_get(lungo_obj s, lungo_obj i) {
+    uint8_t c = lungo_ascii_at(s, i);
+    return LUNGO_LIKELY(c < 0x80) ? c : lungo_lean_string_utf8_get(s, i);
+}
+LUNGO_INLINE uint32_t lungo_inline_lean_string_utf8_get_fast(lungo_obj s, lungo_obj i) {
+    uint8_t c = lungo_ascii_at(s, i);
+    return LUNGO_LIKELY(c < 0x80) ? c : lungo_lean_string_utf8_get_fast(s, i);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_string_utf8_next(lungo_obj s, lungo_obj i) {
+    return LUNGO_LIKELY(lungo_ascii_at(s, i) < 0x80) ? lungo_box(lungo_unbox(i) + 1) : lungo_lean_string_utf8_next(s, i);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_string_utf8_next_fast(lungo_obj s, lungo_obj i) {
+    return LUNGO_LIKELY(lungo_ascii_at(s, i) < 0x80) ? lungo_box(lungo_unbox(i) + 1)
+                                                     : lungo_lean_string_utf8_next_fast(s, i);
+}
+LUNGO_INLINE lungo_obj lungo_inline_lean_string_push(lungo_obj s, uint32_t c) {
+    lungo_string_object *o = (lungo_string_object *)s;
+    if (LUNGO_LIKELY(c < 0x80 && lungo_is_exclusive(s) && o->size < o->capacity)) {
+        uint8_t *end = lungo_string_data(s) + o->size++;
+        end[-1] = (uint8_t)c;
+        end[0] = 0;
+        o->length++;
+        return s;
+    }
+    return lungo_lean_string_push(s, c);
+}
 
 #ifdef __cplusplus
 }

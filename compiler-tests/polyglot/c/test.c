@@ -42,31 +42,6 @@ static int string_is(const lungo_value *v, const char *expected) {
     return len == strlen(expected) && memcmp(s, expected, len) == 0;
 }
 
-/* Every number that the runtime makes an object of is read back by lungo.h bit for bit. */
-static void boxed_numbers(void) {
-    static const uint64_t low[] = {0, 1, 0x8000000000000, 0xfffffffffffff};
-    for (uint64_t high = 0; high < 0x1000; high++) {
-        for (size_t i = 0; i < sizeof low / sizeof *low; i++) {
-            uint64_t word = high << 52 | low[i], back;
-            uint32_t half = (uint32_t)(word >> 32) ^ (uint32_t)word, half_back;
-            double d;
-            float f;
-            memcpy(&d, &word, sizeof d);
-            memcpy(&f, &half, sizeof f);
-            lungo_obj boxed[] = {lungo_box_float(d), lungo_box_float32(f), lungo_box_uint64(word),
-                                 lungo_box_usize((size_t)word), lungo_box_uint32(half)};
-            d = lungo_unbox_float(boxed[0]);
-            f = lungo_unbox_float32(boxed[1]);
-            memcpy(&back, &d, sizeof back);
-            memcpy(&half_back, &f, sizeof half_back);
-            CHECK(back == word && half_back == half);
-            CHECK(lungo_unbox_uint64(boxed[2]) == word && lungo_unbox_usize(boxed[3]) == (size_t)word);
-            CHECK(lungo_unbox_uint32(boxed[4]) == half);
-            for (size_t k = 0; k < sizeof boxed / sizeof *boxed; k++) lungo_dec(boxed[k]);
-        }
-    }
-}
-
 static uint64_t nat(const lungo_value *v) {
     uint64_t x = 0;
     CHECK(lungo_value_get_nat(v, &x));
@@ -209,8 +184,6 @@ int main(int argc, char **argv) {
     static uint64_t factor = 10;
     polyglot_implement_scaler_host_scale(scale, &factor, NULL);
     polyglot_implement_journal_host_record(record, NULL, NULL);
-
-    boxed_numbers();
 
     /* Nat beyond 64 bits. */
     lungo_value *n = lungo_value_nat(25);

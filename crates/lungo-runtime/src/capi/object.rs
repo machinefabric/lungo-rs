@@ -1,20 +1,28 @@
 //! Objects: allocation, the slow paths of reference counting, closure application, boxing and
 //! literals.
 
-use crate::apply::lean_apply_n;
-use crate::nat::{lean_cstr_to_nat, lean_usize_to_nat};
+use crate::apply::{lean_apply_1, lean_apply_2, lean_apply_n};
+use crate::nat::lean_cstr_to_nat;
 use crate::object::*;
 use std::ffi::{CStr, c_char};
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lungo_alloc_ctor(tag: u32, num_objs: u32, scalar_sz: usize) -> Obj {
-    if tag > LEAN_MAX_CTOR_TAG as u32 || num_objs >= LEAN_MAX_CTOR_FIELDS || scalar_sz >= LEAN_MAX_CTOR_SCALARS_SIZE {
-        lean_internal_panic(&format!(
-            "invalid constructor allocation (tag {tag}, {num_objs} object fields, {scalar_sz} scalar bytes)"
-        ));
-    }
-    unsafe { lean_alloc_ctor(tag, num_objs, scalar_sz) }
+pub unsafe extern "C" fn lungo_alloc_object(size: usize, tag: u8, other: u8) -> Obj {
+    unsafe { lean_alloc_small_object(size, tag, other) }
 }
+
+/// What `lungo_alloc_ctor` of `lungo.h` calls for a constructor that cannot be.
+#[unsafe(no_mangle)]
+pub extern "C" fn lungo_panic_constructor(tag: u32, num_objs: u32, scalar_sz: usize) -> ! {
+    lean_internal_panic(&format!(
+        "invalid constructor allocation (tag {tag}, {num_objs} object fields, {scalar_sz} scalar bytes)"
+    ))
+}
+
+const _: () = assert!(
+    LEAN_MAX_CTOR_TAG == 243 && LEAN_MAX_CTOR_FIELDS == 256 && LEAN_MAX_CTOR_SCALARS_SIZE == 1024,
+    "lungo_alloc_ctor in lungo.h checks for other limits"
+);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lungo_alloc_closure(fun: *const (), arity: u32, num_fixed: u32) -> Obj {
@@ -64,9 +72,17 @@ macro_rules! apply_k {
     };
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lungo_apply_1(f: Obj, a1: Obj) -> Obj {
+    unsafe { lean_apply_1(f, a1) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lungo_apply_2(f: Obj, a1: Obj, a2: Obj) -> Obj {
+    unsafe { lean_apply_2(f, a1, a2) }
+}
+
 apply_k! {
-    lungo_apply_1(a1);
-    lungo_apply_2(a1, a2);
     lungo_apply_3(a1, a2, a3);
     lungo_apply_4(a1, a2, a3, a4);
     lungo_apply_5(a1, a2, a3, a4, a5);
@@ -89,28 +105,30 @@ pub unsafe extern "C" fn lungo_apply_m(f: Obj, n: usize, args: *const Obj) -> Ob
     unsafe { lean_apply_n(f, std::slice::from_raw_parts(args, n)) }
 }
 
+// The boxed numbers that `lungo.h` does not make itself: those a pointer has no room for.
+
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lungo_box_uint32(v: u32) -> Obj {
+pub unsafe extern "C" fn lungo_uint32_object(v: u32) -> Obj {
     unsafe { lean_box_uint32(v) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lungo_box_uint64(v: u64) -> Obj {
+pub unsafe extern "C" fn lungo_uint64_object(v: u64) -> Obj {
     unsafe { lean_box_uint64(v) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lungo_box_usize(v: usize) -> Obj {
+pub unsafe extern "C" fn lungo_usize_object(v: usize) -> Obj {
     unsafe { lean_box_usize(v) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lungo_box_float(v: f64) -> Obj {
+pub unsafe extern "C" fn lungo_float_object(v: f64) -> Obj {
     unsafe { lean_box_float(v) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lungo_box_float32(v: f32) -> Obj {
+pub unsafe extern "C" fn lungo_float32_object(v: f32) -> Obj {
     unsafe { lean_box_float32(v) }
 }
 
@@ -119,11 +137,6 @@ pub unsafe extern "C" fn lungo_box_float32(v: f32) -> Obj {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lungo_mk_string_unchecked(bytes: *const u8, size: usize, len: usize) -> Obj {
     unsafe { lean_mk_string_unchecked(std::slice::from_raw_parts(bytes, size), len) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn lungo_usize_to_nat(n: usize) -> Obj {
-    lean_usize_to_nat(n)
 }
 
 /// The `Nat` of the decimal numeral `digits` (NUL-terminated ASCII digits).
