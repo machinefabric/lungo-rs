@@ -286,7 +286,9 @@ fn test0099_ir_prints_bridge_ir() {
     let out = ok(&["ir", "Formal.run"]);
     assert!(out.contains("def Formal.run"), "{out}");
     assert!(out.contains("case[tobj] x_1 : tobj of"), "{out}");
-    assert!(out.contains("def Formal.run._boxed"), "compiler auxiliaries are included:\n{out}");
+    let out = ok(&["ir", "Int.repr"]);
+    assert!(out.contains("def Int.repr "), "{out}");
+    assert!(out.contains("def Int.repr._"), "compiler auxiliaries are included:\n{out}");
 }
 
 /// TEST0100: rust prints generated code
