@@ -13,6 +13,7 @@ use crate::object::*;
 use num_bigint::{BigInt, Sign};
 use num_integer::Integer;
 use num_traits::{ToPrimitive, Zero};
+use std::borrow::Cow;
 
 /// Boxes a C `int` as an `Int` scalar.
 #[inline(always)]
@@ -68,9 +69,14 @@ pub fn lean_cstr_to_int(s: &str) -> Obj {
     int_from_bigint(v)
 }
 
+/// The value of an `Int`: read where it is, when it is a big number.
 #[inline]
-unsafe fn big(o: Obj) -> BigInt {
-    unsafe { int_to_bigint(o) }
+unsafe fn big<'a>(o: Obj) -> Cow<'a, BigInt> {
+    if o.is_scalar() {
+        Cow::Owned(BigInt::from(lean_scalar_to_int64(o)))
+    } else {
+        Cow::Borrowed(unsafe { mpz_value(o) })
+    }
 }
 
 fn tdiv(n: &BigInt, d: &BigInt) -> BigInt {
@@ -110,15 +116,15 @@ big_paths! {
     }
 
     fn big_add(a1: Obj, a2: Obj) -> Obj {
-        int_from_bigint(big(a1) + big(a2))
+        int_from_bigint(&*big(a1) + &*big(a2))
     }
 
     fn big_sub(a1: Obj, a2: Obj) -> Obj {
-        int_from_bigint(big(a1) - big(a2))
+        int_from_bigint(&*big(a1) - &*big(a2))
     }
 
     fn big_mul(a1: Obj, a2: Obj) -> Obj {
-        int_from_bigint(big(a1) * big(a2))
+        int_from_bigint(&*big(a1) * &*big(a2))
     }
 
     fn big_div(a1: Obj, a2: Obj) -> Obj {
