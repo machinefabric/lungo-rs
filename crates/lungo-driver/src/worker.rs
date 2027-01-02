@@ -494,6 +494,9 @@ pub fn run(worker: &Worker, toolchain: &Toolchain, request: &Request, opts: &Run
             None => cmd.env_remove(k),
         };
     }
+    // A panic in Lean's compiler is a fault there or here. By default Lean writes a line and goes on with
+    // some value, and the program would be made from that.
+    cmd.env("LEAN_ABORT_ON_PANIC", "1");
     opts.limits.check_enforceable()?;
     let (mut child, tree) =
         ProcessTree::spawn(&mut cmd, opts.limits).map_err(|e| Error::io("cannot start the Lean worker", e))?;
