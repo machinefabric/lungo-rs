@@ -658,6 +658,7 @@ def stringPrims : List (String × Prim) := [
           return ← ret (bool (String.Slice.Pattern.Internal.memcmpStr l r ls rs len h₁ h₂))
       fail "comparison out of bounds"
     | as => arity 5 as),
+  ("lungo_nat_to_digits", binary fun b n => do mkList ((Nat.toDigits (← nat b) (← nat n)).map fun c => .box c.val.toNat)),
   ("lean_string_data", unary fun s => do mkList ((← str s).toList.map fun c => .box c.val.toNat)),
   ("lean_string_mk", unary fun l => do
     let cs ← (← listVals l).mapM fun | .box n => char (.u32 (UInt32.ofNat n)) | v => fail s!"{v.describe} is not a boxed Char"

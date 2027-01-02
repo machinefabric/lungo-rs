@@ -1,6 +1,6 @@
 //! The whole-program stage and its proof.
 
-use lungo_bir::{Block, Body, Declaration, Expr, IrType, Stmt, Terminator};
+use lungo_bir::{Block, Body, Declaration, Expr, ExternEntry, IrType, Stmt, Terminator};
 use lungo_build::{Environment, configure};
 use lungo_protocol::Success;
 use std::collections::BTreeSet;
@@ -172,4 +172,15 @@ fn test0456_branches_that_cannot_be_reached_are_kept_as_such() {
     let whole = program("test0456", true);
     let used = calls(named(&whole, "Whole.isEmpty"));
     assert!(!used.iter().any(|f| f.contains("instDecidableEqRefusal")), "the comparison was not merged: {used:?}");
+}
+
+/// TEST0459: a program compiled as a whole has the digits of its numbers from the runtime, and one compiled
+/// function by function from Lean's library
+#[test]
+fn test0459_the_runtime_computes_the_digits_of_numbers() {
+    let digits = |whole| named(&program("test0459", whole), "Nat.toDigits").body.clone();
+    let whole = digits(true);
+    let Body::Extern { selected: ExternEntry::Standard { symbol, .. }, .. } = &whole else { panic!("{whole:?}") };
+    assert_eq!(symbol, "lungo_nat_to_digits");
+    assert!(matches!(digits(false), Body::Function { .. }));
 }

@@ -55,6 +55,10 @@ def function (d : LCNF.Decl .pure) (c : LCNF.Code .pure) : CoreM Function := do
     return { params, body := ← fromLean c }
   return { decl := (← read.run' {}), result := resultType d.type d.params.size, safe := d.safe, recursive := d.recursive }
 
+/-- Functions of Lean's library that lungo's runtime computes, by the names it has for them. They mean what
+Lean's definitions say, and are much faster: Lean divides a number once by its base for every digit. -/
+def inRuntime : List (Name × String) := [(``Nat.toDigits, "lungo_nat_to_digits")]
+
 /-- Every function that `roots` reach and that Lean compiled from a definition; the others are
 functions of the runtime and values that modules compute when the program starts. -/
 def gather (roots : Array Name) : CoreM Functions := do
@@ -68,6 +72,7 @@ def gather (roots : Array Name) : CoreM Functions := do
     if seen.contains n then continue
     seen := seen.insert n
     if isExtern env n || hasInitAttr env n then continue
+    if (inRuntime.lookup n).isSome && !roots.contains n then continue
     let some d ← LCNF.getMonoDecl? n | continue
     let .code c := d.value | continue
     let f ← function d c

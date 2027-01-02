@@ -217,7 +217,8 @@ def trust (ctx : Context) (idx : LCNFAdapter.IRIndex) (exports : Std.HashMap Str
 
 /-- The program that `used` reaches, compiled by the whole-program stage. Its functions have the names
 of the definitions they come from, each with the module of that definition. -/
-def wholeProgram (ctx : Context) (used : Array Name) : WorkerM (Std.HashMap Name (Lean.IR.Decl × Nat)) := do
+def wholeProgram (ctx : Context) (idx : LCNFAdapter.IRIndex) (used : Array Name) :
+    WorkerM (Std.HashMap Name (Lean.IR.Decl × Nat)) := do
   -- Lean's compiler recurses over a function's bindings; its own library raises the limit to this.
   let opts := ({} : Options).set `maxRecDepth 100000
   let (decls, _) ← runCore ctx.env opts (Whole.compile used)
@@ -227,6 +228,10 @@ def wholeProgram (ctx : Context) (used : Array Name) : WorkerM (Std.HashMap Name
       | fail .adapter s!"'{d.name}' comes from no module"
     let d := Whole.unmarked d
     out := out.insert d.name (d, modIdx.toNat)
+  for (n, symbol) in Whole.inRuntime do
+    unless out.contains n do
+      let (d, modIdx, _) ← LCNFAdapter.find idx n
+      out := out.insert n (.extern n d.params d.resultType { entries := [.standard `all symbol] }, modIdx)
   return out
 
 def run (request : Protocol.Request) : WorkerM Value := do
@@ -369,7 +374,7 @@ def run (request : Protocol.Request) : WorkerM Value := do
       let exporting := cl.decls.filterMap fun (d, _) => LCNFAdapter.exportedBy exportMap d
       let used := exports ++ initializers ++ operations ++ exporting ++ helperNames ++ runtimeExports.map (·.2) ++
         (if closureNames.contains `main then #[`main] else #[])
-      let whole ← wholeProgram ctx used
+      let whole ← wholeProgram ctx idx used
       LCNFAdapter.closure { idx with whole } exportMap used
     else pure cl
   idx := cl.index
@@ -377,7 +382,8 @@ def run (request : Protocol.Request) : WorkerM Value := do
     -- A function of the stage and one Lean stored may not agree on how their values are passed. What
     -- Lean stored is used only for the values of initializers, whose body is never run, and for
     -- calling a function of the runtime with objects alone.
-    let stored (n : Name) := hasInitAttr env n || (n matches .str _ "_boxed" && isExtern env n.getPrefix)
+    let stored (n : Name) := hasInitAttr env n || (n matches .str _ "_boxed" &&
+      (isExtern env n.getPrefix || (Whole.inRuntime.lookup n.getPrefix).isSome))
     for (d, _) in cl.decls do
       if d matches .fdecl .. then
         unless idx.whole.contains d.name || stored d.name do

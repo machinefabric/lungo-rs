@@ -192,6 +192,16 @@ def refused : IO Unit := do
   let known := refusals.map fun r => (decide (r = .empty), r == .unknown "x", decide (Refusal.tooLong r.ctorIdx = .both 1 2))
   IO.println s!"refusals {same} {known} {repr (refusals.getLast!)}"
 
+/-! ## The digits of numbers, which the runtime computes in place of Lean's library. -/
+
+def digits : IO Unit := do
+  let large : Nat := (List.range 90).foldl (fun a i => a * (i + 2)) 1
+  IO.println s!"digits {large} {-Int.ofNat large} {(toString (large * large)).length}"
+  let ways : List (Nat → List Char) := [Nat.toDigits 10, Nat.toDigits 16, Nat.toDigits 2, Nat.toDigits 0, Nat.toDigits 300]
+  IO.println s!"digits {ways.map fun f => [0, 9, 255, 2 ^ 70].map fun n => String.ofList (f n)}"
+  let bases := (List.range 20).map fun b => String.ofList (Nat.toDigits b (small * 3))
+  IO.println s!"digits {bases} {(Nat.toDigits 1 5).length} {Nat.toDigits large (large * 7 + 3)}"
+
 def main : IO Unit := do
   constants
   effects
@@ -201,3 +211,4 @@ def main : IO Unit := do
   tasks
   addresses
   refused
+  digits

@@ -113,6 +113,37 @@ fn big_log2(v: &BigInt) -> u64 {
     if v.sign() != Sign::Plus { 0 } else { v.bits() - 1 }
 }
 
+/// The character of a digit, `*` for one beyond `f`, as `Nat.digitChar`.
+fn digit_char(d: usize) -> u8 {
+    *b"0123456789abcdef".get(d).unwrap_or(&b'*')
+}
+
+/// The digits of `n` in base `base`, the last one first, as `Nat.toDigits` computes them.
+unsafe fn digits_from_last(base: Obj, n: Obj) -> Vec<u8> {
+    unsafe {
+        let Some(radix) = base.is_scalar().then(|| lean_unbox(base)).filter(|b| *b <= 256) else {
+            let (base, mut n) = (big(base).into_owned(), big(n).into_owned());
+            let mut digits = Vec::new();
+            loop {
+                let (quotient, digit) = n.div_rem(&base);
+                digits.push(digit_char(digit.to_usize().unwrap_or(usize::MAX)));
+                if quotient.is_zero() {
+                    return digits;
+                }
+                n = quotient;
+            }
+        };
+        match radix {
+            // `n % 0 = n` and `n / 0 = 0`.
+            0 => vec![digit_char(if n.is_scalar() { lean_unbox(n) } else { usize::MAX })],
+            // Dividing by one never ends, and Lean stops after `n + 1` digits.
+            1 if n.is_scalar() => vec![b'0'; if lean_unbox(n) == 0 { 1 } else { lean_unbox(n) + 1 }],
+            1 => lean_internal_panic_out_of_memory(),
+            _ => big(n).magnitude().to_radix_le(radix as u32).into_iter().map(|d| digit_char(d as usize)).collect(),
+        }
+    }
+}
+
 big_paths! {
     fn big_succ(a: Obj) -> Obj {
         nat_from_bigint(mpz_value(a) + 1u32)
@@ -381,6 +412,19 @@ pub mod externs {
             }
         }
 
+        /// `Nat.toDigits base n`, which Lean's library computes by dividing the whole number once for
+        /// every digit. Programs compiled as a whole call this in its place.
+        fn lungo_nat_to_digits(base: b_obj, n: b_obj) -> obj {
+            let mut list = lean_box(0);
+            for digit in digits_from_last(base, n) {
+                let cell = lean_alloc_ctor(1, 2, 0);
+                lean_ctor_set(cell, 0, lean_box(digit as usize));
+                lean_ctor_set(cell, 1, list);
+                list = cell;
+            }
+            list
+        }
+
         fn lean_nat_log2(a: b_obj) -> obj {
             if a.is_scalar() {
                 let n = lean_unbox(a);
@@ -457,6 +501,55 @@ mod tests {
                         lean_dec(x);
                         lean_dec(y);
                     }
+                }
+            }
+        }
+    }
+
+    /// TEST0458: the digits of a number in every kind of base are those of Lean's definition
+    #[test]
+    fn test0458_digits_match_leans_definition() {
+        // `Nat.toDigitsCore` as it is written in Lean, with its fuel.
+        fn lean(base: &BigUint, n: &BigUint) -> String {
+            let (mut digits, mut rest) = (Vec::new(), n.clone());
+            let mut fuel = n + 1u32;
+            while !fuel.is_zero() {
+                fuel -= 1u32;
+                let d = if base.is_zero() { rest.clone() } else { &rest % base };
+                rest = if base.is_zero() { BigUint::ZERO } else { &rest / base };
+                digits.push(
+                    d.to_usize()
+                        .and_then(|d| char::from_digit(d as u32, 16))
+                        .filter(|_| d < BigUint::from(16u32))
+                        .unwrap_or('*'),
+                );
+                if rest.is_zero() {
+                    break;
+                }
+            }
+            digits.iter().rev().collect()
+        }
+        let huge = BigUint::from(7u32).pow(3000);
+        let bases = [0u64, 1, 2, 3, 8, 10, 16, 17, 255, 256, 257, 1000, u32::MAX as u64, u64::MAX];
+        let bases = bases.map(BigUint::from).into_iter().chain([BigUint::from(1u32) << 100]);
+        for base in bases {
+            let one = base == BigUint::from(1u32);
+            for n in [0u64, 1, 9, 10, 15, 16, 255, 256, 12345, u64::MAX].map(BigUint::from).iter().chain([&huge]) {
+                if one && *n > BigUint::from(12345u32) {
+                    continue;
+                }
+                unsafe {
+                    let (b, x) = (nat_from_biguint(base.clone()), nat_from_biguint(n.clone()));
+                    let list = lungo_nat_to_digits(b, x);
+                    let (mut text, mut cell) = (String::new(), list);
+                    while !cell.is_scalar() {
+                        text.push(char::from_u32(lean_unbox(lean_ctor_get(cell, 0)) as u32).unwrap());
+                        cell = lean_ctor_get(cell, 1);
+                    }
+                    assert_eq!(text, lean(&base, n), "{n} in base {base}");
+                    lean_dec(list);
+                    lean_dec(b);
+                    lean_dec(x);
                 }
             }
         }
