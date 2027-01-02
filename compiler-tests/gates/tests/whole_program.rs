@@ -133,3 +133,27 @@ fn test0454_merged_definitions_are_still_named_in_the_trust_report() {
     assert!(whole.extern_dependencies.iter().any(|e| e == "whole_outside"), "{:?}", whole.extern_dependencies);
     assert_eq!(whole, facts(false));
 }
+
+/// TEST0455: the whole-program stage leaves every place where a program changes an object that nobody else
+/// has in place of making another
+#[test]
+fn test0455_objects_are_still_changed_in_place() {
+    fn in_place(b: &Block) -> usize {
+        let here = b.stmts.iter().map(|s| match s {
+            Stmt::Let { expr: Expr::IsShared { .. }, .. } => 1,
+            Stmt::Join { body, .. } => in_place(body),
+            _ => 0,
+        });
+        let after = match &b.terminator {
+            Terminator::Case { alts, .. } => alts.iter().map(|a| in_place(a.body())).sum(),
+            _ => 0,
+        };
+        here.sum::<usize>() + after
+    }
+    let places = |whole| match &named(&program("test0455", whole), "Whole.Tree.ins").body {
+        Body::Function { block } => in_place(block),
+        Body::Extern { .. } => unreachable!("it is written in Lean"),
+    };
+    let (whole, lean) = (places(true), places(false));
+    assert!(lean > 0 && whole >= lean, "{whole} places with the stage, {lean} without it");
+}

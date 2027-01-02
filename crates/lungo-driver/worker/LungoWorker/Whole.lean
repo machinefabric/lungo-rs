@@ -380,7 +380,7 @@ def toDecl (n : Name) (f : Function) : LCNF.CompilerM (LCNF.Decl .pure) := do
   }
 
 /-- Passes of Lean's typed stage that clean up after each transformation. -/
-def cleaning : List Name := [`simp, `commonJoinPointArgs, `reduceJpArity, `structProjCases, `floatLetIn, `extendJoinPointContext]
+def cleaning : List Name := [`simp, `commonJoinPointArgs, `reduceJpArity, `structProjCases, `floatLetIn]
 
 /-- `f` as Lean's simplifier leaves it. -/
 def clean (n : Name) (f : Function) : CoreM Function := LCNF.CompilerM.run (phase := .mono) do
@@ -399,10 +399,13 @@ def settle (n : Name) (f : Function) : CoreM Function := do
     f ← clean n { f with decl := { f.decl with body := body.know [] } }
   clean n { f with decl := { f.decl with body := (f.decl.body.know []).sink [] } }
 
-/-- The last passes of Lean's compiler, over a group of functions that call each other. -/
+/-- The last passes of Lean's compiler, over a group of functions that call each other. Left out, here and
+above, is `extendJoinPointContext`. It moves a join point out of the one it stands in and passes it the
+fields of an object in place of the object, whose memory is then no longer at hand where the join point
+makes another. Merging puts join points into join points often, which is rare in what Lean compiles. -/
 def lower (group : Array (Name × Function)) : CoreM (Array Lean.IR.Decl) := LCNF.CompilerM.run (phase := .mono) do
   let passes := (LCNF.builtinPassManager.monoPassesNoLambda ++ LCNF.builtinPassManager.impurePasses).filter
-    (·.name != `inferVisibility)
+    (fun (p : LCNF.Pass) => p.name != `inferVisibility && p.name != `extendJoinPointContext)
   let out ← runPasses passes .impure (← group.mapM fun (n, f) => toDecl n f)
   LCNF.withPhase .impure <| Lean.IR.toIR out
 
