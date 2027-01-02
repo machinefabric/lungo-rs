@@ -8,7 +8,7 @@
  * counting over that layout; everything else is implemented by the runtime library.
  *
  * The header and the library must be of the same lungo version: generated programs call
- * `lungo_abi_v3`, which only a runtime with this ABI defines.
+ * `lungo_abi_v4`, which only a runtime with this ABI defines.
  *
  * Copyright the lungo authors. Licensed under the Apache License, Version 2.0.
  */
@@ -29,10 +29,10 @@ extern "C" {
 /* Version and portability                                                                     */
 /* ------------------------------------------------------------------------------------------ */
 
-#define LUNGO_ABI_VERSION 3
+#define LUNGO_ABI_VERSION 4
 
-/* Defined only by a runtime library with ABI version 3; returns LUNGO_ABI_VERSION. */
-uint32_t lungo_abi_v3(void);
+/* Defined only by a runtime library with ABI version 4; returns LUNGO_ABI_VERSION. */
+uint32_t lungo_abi_v4(void);
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
@@ -221,7 +221,9 @@ lungo_obj lungo_apply_16(lungo_obj f, lungo_obj a1, lungo_obj a2, lungo_obj a3, 
                          lungo_obj a12, lungo_obj a13, lungo_obj a14, lungo_obj a15, lungo_obj a16);
 lungo_obj lungo_apply_m(lungo_obj f, size_t n, const lungo_obj *args);
 
-/* Boxing of scalars that do not fit a tagged pointer. */
+/* Numbers of a fixed width where an object is expected. Such a value is a scalar if a pointer has
+   room for it and an object otherwise, so check lungo_is_scalar before counting its references,
+   as lungo_inc and lungo_dec do, and read it with these functions alone. */
 lungo_obj lungo_box_uint32(uint32_t v);
 lungo_obj lungo_box_uint64(uint64_t v);
 lungo_obj lungo_box_usize(size_t v);
@@ -234,10 +236,34 @@ LUNGO_INLINE uint32_t lungo_unbox_uint32(lungo_obj o) {
     return (uint32_t)lungo_unbox(o);
 #endif
 }
-LUNGO_INLINE uint64_t lungo_unbox_uint64(lungo_obj o) { return lungo_ctor_get_uint64(o, 0); }
-LUNGO_INLINE size_t lungo_unbox_usize(lungo_obj o) { return lungo_ctor_get_usize(o, 0); }
-LUNGO_INLINE double lungo_unbox_float(lungo_obj o) { return lungo_ctor_get_float(o, 0); }
-LUNGO_INLINE float lungo_unbox_float32(lungo_obj o) { return lungo_ctor_get_float32(o, 0); }
+LUNGO_INLINE uint64_t lungo_unbox_uint64(lungo_obj o) {
+    return lungo_is_scalar(o) ? (uint64_t)lungo_unbox(o) : lungo_ctor_get_uint64(o, 0);
+}
+LUNGO_INLINE size_t lungo_unbox_usize(lungo_obj o) {
+    return lungo_is_scalar(o) ? lungo_unbox(o) : lungo_ctor_get_usize(o, 0);
+}
+LUNGO_INLINE double lungo_unbox_float(lungo_obj o) {
+#if UINTPTR_MAX != 0xffffffffu
+    if (lungo_is_scalar(o)) {
+        /* All bits but the second of the exponent, which is the opposite of the first. */
+        uint64_t s = (uint64_t)lungo_unbox(o);
+        uint64_t bits = (s >> 61 << 62) | ((~s >> 61 & 1) << 61) | (s & (((uint64_t)1 << 61) - 1));
+        double v;
+        memcpy(&v, &bits, sizeof v);
+        return v;
+    }
+#endif
+    return lungo_ctor_get_float(o, 0);
+}
+LUNGO_INLINE float lungo_unbox_float32(lungo_obj o) {
+    if (lungo_is_scalar(o)) {
+        uint32_t bits = (uint32_t)lungo_unbox(o);
+        float v;
+        memcpy(&v, &bits, sizeof v);
+        return v;
+    }
+    return lungo_ctor_get_float32(o, 0);
+}
 
 /* Literals. */
 lungo_obj lungo_mk_string_unchecked(const uint8_t *bytes, size_t size, size_t len);

@@ -46,6 +46,11 @@ fn text() -> impl Strategy<Value = String> {
     ]
 }
 
+/// 64-bit words on both sides of what a pointer has room for.
+fn word() -> impl Strategy<Value = u64> {
+    prop_oneof![any::<u64>(), 0u64..9, ((1u64 << 63) - 3)..((1 << 63) + 3), Just(u64::MAX)]
+}
+
 fn float() -> impl Strategy<Value = f64> {
     prop_oneof![
         any::<f64>(),
@@ -182,6 +187,23 @@ proptest! {
         let arr = FloatArray::from(xs);
         same("floats", pure::floats(arr.clone()), oracle::floats(arr.clone()))?;
         same("scaled", pure::scaled(arr.clone(), k), oracle::scaled(arr, k))?;
+    }
+
+    /// TEST0440: numbers in lists, arrays and options, and through a function of the caller's, cross
+    /// as each runtime represents them
+    #[test]
+    fn test0440_boxed_numbers(
+        ws in prop::collection::vec(word(), 0..8),
+        xs in prop::collection::vec(float(), 0..8),
+        y in prop::option::of(any::<f32>()),
+    ) {
+        let (w, s) = (List::from(ws.clone()), ws.iter().map(|w| *w as usize).collect::<Vec<_>>());
+        let xs = List::from(xs);
+        same(
+            "boxedOps",
+            pure::boxed_ops(w.clone(), s.clone(), xs.clone(), y, LeanClosure::from_fn(f64::to_bits)),
+            oracle::boxed_ops(w, s, xs, y, LeanClosure::from_fn(f64::to_bits)),
+        )?;
     }
 
     /// TEST0014: strings

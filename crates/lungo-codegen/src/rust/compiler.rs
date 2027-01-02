@@ -10,6 +10,8 @@
 //!   `goto _start` does;
 //! * reference counting, constructor layout, boxing, and closure operations call the runtime
 //!   primitives with the same names as `lean.h`;
+//! * references are counted with a check for a scalar also where Lean's compiler knows an object,
+//!   since a boxed number is one in Lean's runtime and often a scalar in lungo's;
 //! * nullary declarations are persistent constants, laid out in the program where their value is
 //!   known and evaluated on first use otherwise.
 
@@ -349,28 +351,23 @@ impl<'e, 'a> FnCtx<'e, 'a> {
                     let setter = scalar_accessor(*ty, "set")?;
                     w.line(format!("{RT}::{setter}(x_{var}, {}, x_{value});", scalar_offset(*index, *offset)));
                 }
-                Stmt::Inc { var, count, checked, persistent } => {
+                Stmt::Inc { var, count, persistent, .. } => {
                     if !persistent {
-                        let f = match (*count == 1, *checked) {
-                            (true, true) => format!("lean_inc(x_{var})"),
-                            (true, false) => format!("lean_inc_ref(x_{var})"),
-                            (false, true) => format!("lean_inc_n(x_{var}, {count})"),
-                            (false, false) => format!("lean_inc_ref_n(x_{var}, {count})"),
+                        let f = match count {
+                            1 => format!("lean_inc(x_{var})"),
+                            _ => format!("lean_inc_n(x_{var}, {count})"),
                         };
                         w.line(format!("{RT}::{f};"));
                     }
                 }
-                Stmt::Dec { var, count, checked, persistent } => {
+                Stmt::Dec { var, count, persistent, .. } => {
                     if *count != 1 {
                         return Err(CodegenError::adapter(&self.decl.name, "decrement by more than one"));
                     }
                     if !persistent {
                         match self.fields.get(var) {
                             Some(n) => w.line(format!("{RT}::lean_dec_ref_known(x_{var}, {n});")),
-                            None => {
-                                let f = if *checked { "lean_dec" } else { "lean_dec_ref" };
-                                w.line(format!("{RT}::{f}(x_{var});"));
-                            }
+                            None => w.line(format!("{RT}::lean_dec(x_{var});")),
                         }
                     }
                 }
@@ -610,6 +607,31 @@ fn scalar_accessor(ty: IrType, op: &str) -> Result<String, CodegenError> {
 mod tests {
     use super::*;
 
+    /// The lines of the function of one parameter `x_1` with the body `block` that hold `what`.
+    fn lines_with(what: &str, block: Block) -> Vec<String> {
+        let param = Param { var: 1, ty: IrType::Tobject, borrow: false };
+        let (name, module, result) = ("f".to_owned(), "M".to_owned(), IrType::Tagged);
+        let decl =
+            Declaration { name, module, origin: None, params: vec![param], result, body: Body::Function { block } };
+        let (externs, sources) = (ExternPlan::default(), SourceIndex::new(&[], ""));
+        let e = Emitter { decls: HashMap::new(), externs: &externs, sources: &sources, init_values: HashMap::new() };
+        let mut w = Writer::new();
+        e.declaration(&mut w, &decl).expect("a valid declaration");
+        w.finish().lines().filter(|l| l.contains(what)).map(|l| l.trim().to_owned()).collect()
+    }
+
+    /// TEST0444: references are counted with a check for a scalar also where Lean's compiler knows an
+    /// object, since a boxed number is a scalar here wherever it can be
+    #[test]
+    fn test0444_references_are_counted_with_a_check_for_a_scalar() {
+        let inc = |count| Stmt::Inc { var: 1, count, checked: false, persistent: false };
+        let dec = Stmt::Dec { var: 1, count: 1, checked: false, persistent: false };
+        let block = Block { stmts: vec![inc(1), inc(3), dec], terminator: Terminator::Ret { arg: Arg::Erased } };
+        let expected =
+            ["rt::lean_inc(x_1);", "rt::lean_inc_n(x_1, 3);", "rt::lean_dec(x_1);", "return rt::lean_box(0);"];
+        assert_eq!(lines_with("rt::lean_", block), expected);
+    }
+
     /// TEST0438: in the alternative of a constructor its object is freed with that constructor's
     /// fields, and elsewhere as any object
     #[test]
@@ -630,23 +652,10 @@ mod tests {
                 Alt::Default { body: free() },
             ]),
         };
-        let emit = |block| {
-            let param = Param { var: 1, ty: IrType::Tobject, borrow: false };
-            let (name, module, result) = ("f".to_owned(), "M".to_owned(), IrType::Tagged);
-            let decl =
-                Declaration { name, module, origin: None, params: vec![param], result, body: Body::Function { block } };
-            let (externs, sources) = (ExternPlan::default(), SourceIndex::new(&[], ""));
-            let e =
-                Emitter { decls: HashMap::new(), externs: &externs, sources: &sources, init_values: HashMap::new() };
-            let mut w = Writer::new();
-            e.declaration(&mut w, &decl).expect("a valid declaration");
-            let text = w.finish();
-            text.lines().filter(|l| l.contains("lean_dec")).map(|l| l.trim().to_owned()).collect::<Vec<_>>()
-        };
         // The second has a scalar field only, the third is a scalar itself.
         let known = |n| format!("rt::lean_dec_ref_known(x_1, {n});");
         let any = "rt::lean_dec(x_1);".to_owned();
-        assert_eq!(emit(block), [known(2), known(0), any.clone(), any.clone()]);
-        assert_eq!(emit(inner), [any]);
+        assert_eq!(lines_with("lean_dec", block), [known(2), known(0), any.clone(), any.clone()]);
+        assert_eq!(lines_with("lean_dec", inner), [any]);
     }
 }

@@ -1207,19 +1207,21 @@ pub unsafe fn dealloc_raw(o: Obj) {
 
 // ---------------------------------------------------------------------------------------------
 // Boxing
+//
+// A number of a fixed width where an object is expected: in a list, an array, a closure. Lean's
+// runtime makes an object for each one of 64 bits or of floating point. Here the number is in the
+// pointer, as a small `Nat` is, whenever it has room there, and only the others are objects. So such
+// a value may always be a scalar, also where Lean's compiler takes it for an object, and generated
+// code checks before it counts references.
+//
+// These functions, and their counterparts in `lungo.h`, are the only ones that know how a boxed
+// number is represented. Values of Lean's own runtime (`LeanOracle`) are always objects, which the
+// `unbox` functions read as well; they are made by that runtime, never by the `box` functions.
 // ---------------------------------------------------------------------------------------------
 
 #[inline(always)]
 pub unsafe fn lean_box_uint32(v: u32) -> Obj {
-    if usize::BITS == 32 {
-        unsafe {
-            let r = lean_alloc_ctor(0, 0, 4);
-            lean_ctor_set_uint32(r, 0, v);
-            r
-        }
-    } else {
-        lean_box(v as usize)
-    }
+    if usize::BITS == 32 { unsafe { box_object::<4>(v.to_ne_bytes()) } } else { lean_box(v as usize) }
 }
 
 #[inline(always)]
@@ -1229,58 +1231,82 @@ pub unsafe fn lean_unbox_uint32(o: Obj) -> u32 {
 
 #[inline(always)]
 pub unsafe fn lean_box_uint64(v: u64) -> Obj {
-    unsafe {
-        let r = lean_alloc_ctor(0, 0, 8);
-        lean_ctor_set_uint64(r, 0, v);
-        r
-    }
+    if v <= LEAN_MAX_SMALL_NAT as u64 { lean_box(v as usize) } else { unsafe { box_object(v.to_ne_bytes()) } }
 }
 
 #[inline(always)]
 pub unsafe fn lean_unbox_uint64(o: Obj) -> u64 {
-    unsafe { lean_ctor_get_uint64(o, 0) }
+    if o.is_scalar() { lean_unbox(o) as u64 } else { unsafe { lean_ctor_get_uint64(o, 0) } }
 }
 
 #[inline(always)]
 pub unsafe fn lean_box_usize(v: usize) -> Obj {
-    unsafe {
-        let r = lean_alloc_ctor(0, 0, size_of::<usize>());
-        lean_ctor_set_usize(r, 0, v);
-        r
-    }
+    if v <= LEAN_MAX_SMALL_NAT { lean_box(v) } else { unsafe { box_object(v.to_ne_bytes()) } }
 }
 
 #[inline(always)]
 pub unsafe fn lean_unbox_usize(o: Obj) -> usize {
-    unsafe { lean_ctor_get_usize(o, 0) }
+    if o.is_scalar() { lean_unbox(o) } else { unsafe { lean_ctor_get_usize(o, 0) } }
+}
+
+/// The 63 bits that stand for the float of these 64, if it can be a scalar: one whose two highest
+/// bits of the exponent differ, so that the second need not be kept. Those are the numbers from
+/// about 1e-154 to 1e154, of either sign.
+#[inline(always)]
+const fn float_to_scalar(bits: u64) -> Option<usize> {
+    if usize::BITS == 64 && (bits >> 62 ^ bits >> 61) & 1 == 1 {
+        Some((bits >> 62 << 61 | bits & LOW_61) as usize)
+    } else {
+        None
+    }
 }
 
 #[inline(always)]
+const fn float_of_scalar(scalar: usize) -> u64 {
+    let s = scalar as u64;
+    s >> 61 << 62 | (!s >> 61 & 1) << 61 | s & LOW_61
+}
+
+const LOW_61: u64 = (1 << 61) - 1;
+
+#[inline(always)]
 pub unsafe fn lean_box_float(v: f64) -> Obj {
-    unsafe {
-        let r = lean_alloc_ctor(0, 0, 8);
-        lean_ctor_set_float(r, 0, v);
-        r
+    let bits = v.to_bits();
+    match float_to_scalar(bits) {
+        Some(scalar) => lean_box(scalar),
+        // Arrays are often made of zeros, so they share one.
+        None if bits == 0 => crate::init::ZERO.get(),
+        None => unsafe { box_object(v.to_ne_bytes()) },
     }
 }
 
 #[inline(always)]
 pub unsafe fn lean_unbox_float(o: Obj) -> f64 {
-    unsafe { lean_ctor_get_float(o, 0) }
-}
-
-#[inline(always)]
-pub unsafe fn lean_box_float32(v: f32) -> Obj {
-    unsafe {
-        let r = lean_alloc_ctor(0, 0, 4);
-        lean_ctor_set_float32(r, 0, v);
-        r
+    if usize::BITS == 64 && o.is_scalar() {
+        f64::from_bits(float_of_scalar(lean_unbox(o)))
+    } else {
+        unsafe { lean_ctor_get_float(o, 0) }
     }
 }
 
 #[inline(always)]
+pub unsafe fn lean_box_float32(v: f32) -> Obj {
+    if usize::BITS == 32 { unsafe { box_object(v.to_ne_bytes()) } } else { lean_box(v.to_bits() as usize) }
+}
+
+#[inline(always)]
 pub unsafe fn lean_unbox_float32(o: Obj) -> f32 {
-    unsafe { lean_ctor_get_float32(o, 0) }
+    if o.is_scalar() { f32::from_bits(lean_unbox(o) as u32) } else { unsafe { lean_ctor_get_float32(o, 0) } }
+}
+
+/// A number that is not a scalar: an object without object fields, as in Lean's runtime.
+#[inline]
+unsafe fn box_object<const N: usize>(bytes: [u8; N]) -> Obj {
+    unsafe {
+        let r = lean_alloc_ctor(0, 0, N);
+        (lean_ctor_obj_cptr(r) as *mut [u8; N]).write(bytes);
+        r
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

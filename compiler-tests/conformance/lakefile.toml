@@ -58,6 +58,10 @@ name = "unsafe"
 root = "Conformance.Unsafe"
 
 [[lean_exe]]
+name = "boxed"
+root = "Conformance.Boxed"
+
+[[lean_exe]]
 name = "process"
 root = "Conformance.Process"
 

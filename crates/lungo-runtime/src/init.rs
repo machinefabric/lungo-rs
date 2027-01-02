@@ -140,6 +140,25 @@ impl StaticUint32 {
     }
 }
 
+/// A float as an object.
+#[repr(C)]
+pub struct StaticFloat {
+    size: Size,
+    object: Object,
+    value: f64,
+}
+
+/// The zero that every boxed `0.0` is.
+pub(crate) static ZERO: StaticFloat =
+    StaticFloat { size: Size(size_of::<Object>() + 8), object: Object::persistent(0), value: 0.0 };
+
+impl StaticFloat {
+    #[inline(always)]
+    pub const fn get(&'static self) -> Obj {
+        Obj::from_raw(unsafe { (&raw const *self).byte_add(PREFIX) as *mut Object })
+    }
+}
+
 /// The value of an `initialize x : T ← act` declaration, set once during module initialization.
 pub struct InitCell<T: Copy + Send + Sync + 'static> {
     name: &'static str,

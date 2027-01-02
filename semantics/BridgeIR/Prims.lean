@@ -115,6 +115,10 @@ def ctor (v : Val) : PrimM (Nat × Array Val × ByteArray) := do
 def mkObj (tag : Nat) (objs : Array Val) (sc : ByteArray := .empty) : PrimM Val :=
   alloc (.ctor tag objs sc)
 
+/-- A `Float` where a value of any type is expected: an object that holds its bits. -/
+def mkBoxedFloat (x : Float) : PrimM Val := do
+  mkObj 0 #[] (← lift (writeLE (ByteArray.mk (Array.replicate 8 0)) 0 8 x.toBits.toNat))
+
 def u8 : Val → PrimM UInt8 | .u8 v => pure v | v => fail s!"{v.describe} is not a u8"
 def u16 : Val → PrimM UInt16 | .u16 v => pure v | v => fail s!"{v.describe} is not a u16"
 def u32 : Val → PrimM UInt32 | .u32 v => pure v | v => fail s!"{v.describe} is not a u32"
@@ -459,6 +463,8 @@ def scalarArrayPrims : List (String × Prim) := [
       if !objs.isEmpty then fail "a boxed Float has no object fields"
       return Float.ofBits (UInt64.ofNat (← lift (readLE sc 0 8)))
     alloc (.floatArray ⟨fs⟩)),
+  ("lean_float_array_data", unary fun a => do
+    alloc (.array (← (← floats a).data.mapM mkBoxedFloat))),
   ("lean_float_array_size", unary fun a => do mkNat (← floats a).size),
   ("lean_float_array_fget", binary fun a i => do
     let fs ← floats a
@@ -524,6 +530,7 @@ def numberPrims : List (String × Prim) := [
   ("lean_uint32_to_nat", unary fun a => do mkNat (← u32 a).toNat),
   ("lean_uint32_to_uint64", unary fun a => do return .u64 (← u32 a).toUInt64),
   ("lean_uint64_dec_eq", binary fun a b => do return bool ((← u64 a) == (← u64 b))),
+  ("lean_uint64_add", binary fun a b => do return .u64 ((← u64 a) + (← u64 b))),
   ("lean_uint64_lor", binary fun a b => do return .u64 ((← u64 a) ||| (← u64 b))),
   ("lean_uint64_xor", binary fun a b => do return .u64 ((← u64 a) ^^^ (← u64 b))),
   ("lean_uint64_shift_left", binary fun a b => do return .u64 ((← u64 a) <<< (← u64 b))),
@@ -537,6 +544,7 @@ def numberPrims : List (String × Prim) := [
   ("lean_uint64_to_float32", unary fun a => do return .float32 (← u64 a).toFloat32),
   ("lean_usize_add", binary fun a b => do return .usize ((← usize a) + (← usize b))),
   ("lean_usize_sub", binary fun a b => do return .usize ((← usize a) - (← usize b))),
+  ("lean_usize_mul", binary fun a b => do return .usize ((← usize a) * (← usize b))),
   ("lean_usize_land", binary fun a b => do return .usize ((← usize a) &&& (← usize b))),
   ("lean_usize_dec_eq", binary fun a b => do return bool ((← usize a) == (← usize b))),
   ("lean_usize_dec_lt", binary fun a b => do return bool ((← usize a) < (← usize b))),
@@ -592,12 +600,12 @@ def numberPrims : List (String × Prim) := [
   ("lean_float_scaleb", binary fun a b => do return .float (Float.scaleB (← float a) (← int b))),
   ("lean_float_frexp", unary fun a => do
     let (m, e) := Float.frExp (← float a)
-    let bm ← alloc (.ctor 0 #[] (← lift (writeLE (ByteArray.mk (Array.replicate 8 0)) 0 8 m.toBits.toNat)))
-    mkObj 0 #[bm, ← mkInt e]),
+    mkObj 0 #[← mkBoxedFloat m, ← mkInt e]),
   ("lean_float32_div", binary fun a b => do return .float32 ((← float32 a) / (← float32 b))),
   ("lean_float32_mul", binary fun a b => do return .float32 ((← float32 a) * (← float32 b))),
   ("lean_float32_of_bits", unary fun a => do return .float32 (Float32.ofBits (← u32 a))),
   ("lean_float32_to_float", unary fun a => do return .float (← float32 a).toFloat),
+  ("lean_float32_to_bits", unary fun a => do return .u32 (← float32 a).toBits),
   ("lean_float32_to_string", unary fun a => do mkStr (← float32 a).toString),
   ("lean_float32_to_uint8", unary fun a => do return .u8 (← float32 a).toUInt8),
   ("sqrtf", unary fun a => do return .float32 (Float32.sqrt (← float32 a)))

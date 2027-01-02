@@ -18,6 +18,11 @@ def floatOps (x y : Float) : Float × Float × Float × Bool × UInt64 :=
 
 def float32Ops (x : Float32) : Float32 × Float := (x * x - 1.5, x.toFloat)
 
+/-- Numbers in lists and arrays, which hold them as they hold values of any type. -/
+def boxedOps (ws : List UInt64) (ss : Array USize) (xs : List Float) (ys : Option Float32) (f : Float → UInt64) :
+    List UInt64 × Array USize × List Float × Option Float32 × List UInt64 :=
+  (ws.reverse, ss.push 7, xs.map (-·), ys.map (· * 2), xs.map f)
+
 def signedMix (a : Int8) (b : Int16) (c : Int64) (d : ISize) : Int := a.toInt + b.toInt * 3 + c.toInt * 5 - d.toInt
 
 end Facade

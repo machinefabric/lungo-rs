@@ -26,6 +26,27 @@ pub unsafe trait Backend: 'static {
     ///
     /// Every object field must be initialized before the object is used or released.
     unsafe fn alloc_ctor(tag: u32, num_objs: u32, scalar_size: usize) -> Obj;
+    /// A `UInt32` where an object is expected. The functions for numbers make them as Lean's own
+    /// runtime does, which reads no others; the `lean_unbox` functions read those of every runtime.
+    fn box_uint32(v: u32) -> Obj {
+        if usize::BITS == 32 { boxed::<Self, _>(v) } else { rt::lean_box(v as usize) }
+    }
+    /// A `UInt64` where an object is expected.
+    fn box_uint64(v: u64) -> Obj {
+        boxed::<Self, _>(v)
+    }
+    /// A `USize` where an object is expected.
+    fn box_usize(v: usize) -> Obj {
+        boxed::<Self, _>(v)
+    }
+    /// A `Float` where an object is expected.
+    fn box_float(v: f64) -> Obj {
+        boxed::<Self, _>(v)
+    }
+    /// A `Float32` where an object is expected.
+    fn box_float32(v: f32) -> Obj {
+        boxed::<Self, _>(v)
+    }
     /// Retains `o` (which may be a scalar).
     ///
     /// # Safety
@@ -113,6 +134,15 @@ pub unsafe trait Backend: 'static {
     unsafe fn mk_io_user_error(msg: Obj) -> Obj;
 }
 
+/// An object that holds `v` and nothing else.
+fn boxed<B: Backend + ?Sized, T: Copy>(v: T) -> Obj {
+    unsafe {
+        let o = B::alloc_ctor(0, 0, size_of::<T>());
+        (rt::lean_ctor_obj_cptr(o) as *mut T).write(v);
+        o
+    }
+}
+
 /// The lungo runtime.
 pub enum RustBackend {}
 
@@ -136,6 +166,21 @@ static EXTERNAL_CLASS: rt::ExternalClass =
 unsafe impl Backend for RustBackend {
     unsafe fn alloc_ctor(tag: u32, num_objs: u32, scalar_size: usize) -> Obj {
         unsafe { rt::lean_alloc_ctor(tag, num_objs, scalar_size) }
+    }
+    fn box_uint32(v: u32) -> Obj {
+        unsafe { rt::lean_box_uint32(v) }
+    }
+    fn box_uint64(v: u64) -> Obj {
+        unsafe { rt::lean_box_uint64(v) }
+    }
+    fn box_usize(v: usize) -> Obj {
+        unsafe { rt::lean_box_usize(v) }
+    }
+    fn box_float(v: f64) -> Obj {
+        unsafe { rt::lean_box_float(v) }
+    }
+    fn box_float32(v: f32) -> Obj {
+        unsafe { rt::lean_box_float32(v) }
     }
     unsafe fn inc(o: Obj) {
         unsafe { rt::lean_inc(o) }

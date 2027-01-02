@@ -220,6 +220,11 @@ fn test0419_comparing_large_numbers_allocates_nothing() {
     }
 }
 
+/// A number that no pointer has room for: an object of 16 bytes.
+unsafe fn number(i: usize) -> Obj {
+    unsafe { lean_box_uint64(u64::MAX - i as u64) }
+}
+
 /// An object that holds `fields`.
 unsafe fn node(fields: &[Obj]) -> Obj {
     unsafe {
@@ -236,7 +241,7 @@ unsafe fn node(fields: &[Obj]) -> Obj {
 fn test0420_freeing_an_object_of_up_to_16_others_allocates_nothing() {
     unsafe {
         for n in 0..=16 {
-            let fields: Vec<Obj> = (0..n).map(|i| lean_box_float(i as f64)).collect();
+            let fields: Vec<Obj> = (0..n).map(|i| number(i as usize)).collect();
             let o = node(&fields);
             let (allocated, (freed, ())) = allocations(|| freed(|| lean_dec(o)));
             // Each number takes 16 bytes.
@@ -244,13 +249,13 @@ fn test0420_freeing_an_object_of_up_to_16_others_allocates_nothing() {
             assert_eq!((allocated, freed), (NOTHING, whole), "an object of {n} others");
         }
         // What something else still holds stays.
-        let held = lean_box_float(1.5);
+        let held = number(1);
         lean_inc(held);
-        let o = node(&[lean_box_float(0.5), held, lean_box(3)]);
+        let o = node(&[number(0), held, lean_box(3)]);
         let (allocated, (freed, ())) = allocations(|| freed(|| lean_dec(o)));
         assert_eq!((allocated, freed), (NOTHING, Memory { bytes: 32 + 16, blocks: 0 }));
         assert!(lean_is_exclusive(held));
-        assert_eq!(lean_unbox_float(held), 1.5);
+        assert_eq!(lean_unbox_uint64(held), u64::MAX - 1);
         lean_dec(held);
     }
 }
@@ -261,7 +266,7 @@ fn test0420_freeing_an_object_of_up_to_16_others_allocates_nothing() {
 fn test0437_an_object_of_known_fields_is_freed_with_each_of_them() {
     unsafe {
         for n in 0..=6u32 {
-            let held: Vec<Obj> = (0..n).map(|i| lean_box_float(i as f64)).collect();
+            let held: Vec<Obj> = (0..n).map(|i| number(i as usize)).collect();
             held.iter().for_each(|f| lean_inc(*f));
             let o = node(&held);
             lean_inc(o);
@@ -279,6 +284,46 @@ fn test0437_an_object_of_known_fields_is_freed_with_each_of_them() {
     }
 }
 
+/// TEST0439: every number of a fixed width comes back from an object with each of its bits, and
+/// takes no memory where a pointer has room for it
+#[test]
+fn test0439_every_boxed_number_comes_back_with_each_of_its_bits() {
+    // Every exponent and sign, with fractions that set the lowest, the highest, no and every bit:
+    // the zeros, the infinities and NaNs of both kinds with what they carry are among them.
+    let fractions = [0, 1, 1 << 51, (1 << 51) + 1, (1 << 52) - 1, 0x5_5555_5555_5555];
+    let floats = (0..1u64 << 12).flat_map(|high| fractions.map(|low| high << 52 | low));
+    let near = (0..64).flat_map(|k| [(1u64 << k) - 1, 1 << k, (1 << k) + 1, !(1 << k)]);
+    let words: Vec<u64> = floats.chain(near).chain([u64::MAX]).collect();
+    let wide = usize::BITS == 64;
+    for w in words {
+        unsafe {
+            let (memory, o) = allocations(|| lean_box_uint64(w));
+            assert_eq!(memory == NOTHING, w <= LEAN_MAX_SMALL_NAT as u64, "UInt64 {w:#x}");
+            assert_eq!((memory == NOTHING, lean_unbox_uint64(o)), (o.is_scalar(), w));
+            lean_dec(o);
+
+            let (memory, o) = allocations(|| lean_box_usize(w as usize));
+            assert_eq!(memory == NOTHING, w as usize <= LEAN_MAX_SMALL_NAT, "USize {w:#x}");
+            assert_eq!((memory == NOTHING, lean_unbox_usize(o)), (o.is_scalar(), w as usize));
+            lean_dec(o);
+
+            let (memory, o) = allocations(|| lean_box_float(f64::from_bits(w)));
+            let exponent = w >> 52 & 0x7ff;
+            let fits = wide && (0x200..0x600).contains(&exponent);
+            assert_eq!(o.is_scalar(), fits, "Float {w:#x}");
+            assert_eq!(memory == NOTHING, fits || w == 0, "Float {w:#x}");
+            assert_eq!(lean_unbox_float(o).to_bits(), w, "Float {w:#x}");
+            lean_dec(o);
+
+            let single = (w >> 32) as u32 ^ w as u32;
+            let (memory, o) = allocations(|| lean_box_float32(f32::from_bits(single)));
+            assert_eq!((memory == NOTHING, o.is_scalar()), (wide, wide), "Float32 {single:#x}");
+            assert_eq!(lean_unbox_float32(o).to_bits(), single, "Float32 {single:#x}");
+            lean_dec(o);
+        }
+    }
+}
+
 /// TEST0421: a structure of any depth and width is freed whole, on a small stack
 #[test]
 fn test0421_a_structure_of_any_depth_and_width_is_freed_whole_on_a_small_stack() {
@@ -288,7 +333,7 @@ fn test0421_a_structure_of_any_depth_and_width_is_freed_whole_on_a_small_stack()
     unsafe fn chain(length: usize, next_is_last: bool) -> Obj {
         unsafe {
             (0..length).fold(lean_box(0), |next, i| {
-                let number = lean_box_float(i as f64);
+                let number = number(i as usize);
                 node(&if next_is_last { [number, next] } else { [next, number] })
             })
         }

@@ -29,50 +29,6 @@ pub unsafe trait LeanType<B: Backend = RustBackend>: Sized {
     unsafe fn from_lean(o: Obj) -> Self;
 }
 
-pub(crate) unsafe fn box_u32<B: Backend>(v: u32) -> Obj {
-    if usize::BITS == 32 {
-        unsafe {
-            let o = B::alloc_ctor(0, 0, 4);
-            rt::lean_ctor_set_uint32(o, 0, v);
-            o
-        }
-    } else {
-        rt::lean_box(v as usize)
-    }
-}
-
-pub(crate) unsafe fn box_u64<B: Backend>(v: u64) -> Obj {
-    unsafe {
-        let o = B::alloc_ctor(0, 0, 8);
-        rt::lean_ctor_set_uint64(o, 0, v);
-        o
-    }
-}
-
-pub(crate) unsafe fn box_usize<B: Backend>(v: usize) -> Obj {
-    unsafe {
-        let o = B::alloc_ctor(0, 0, size_of::<usize>());
-        rt::lean_ctor_set_usize(o, 0, v);
-        o
-    }
-}
-
-pub(crate) unsafe fn box_f64<B: Backend>(v: f64) -> Obj {
-    unsafe {
-        let o = B::alloc_ctor(0, 0, 8);
-        rt::lean_ctor_set_float(o, 0, v);
-        o
-    }
-}
-
-pub(crate) unsafe fn box_f32<B: Backend>(v: f32) -> Obj {
-    unsafe {
-        let o = B::alloc_ctor(0, 0, 4);
-        rt::lean_ctor_set_float32(o, 0, v);
-        o
-    }
-}
-
 unsafe impl<B: Backend> LeanType<B> for () {
     fn into_lean(self) -> Obj {
         rt::lean_box(0)
@@ -110,7 +66,7 @@ macro_rules! boxed_scalar {
     ($t:ty, $box:ident, $unbox:ident, $via:ty) => {
         unsafe impl<B: Backend> LeanType<B> for $t {
             fn into_lean(self) -> Obj {
-                unsafe { $box::<B>(self as $via) }
+                B::$box(self as $via)
             }
             unsafe fn from_lean(o: Obj) -> Self {
                 unsafe { rt::$unbox(o) as $t }
@@ -118,16 +74,16 @@ macro_rules! boxed_scalar {
         }
     };
 }
-boxed_scalar!(u32, box_u32, lean_unbox_uint32, u32);
-boxed_scalar!(i32, box_u32, lean_unbox_uint32, u32);
-boxed_scalar!(u64, box_u64, lean_unbox_uint64, u64);
-boxed_scalar!(i64, box_u64, lean_unbox_uint64, u64);
+boxed_scalar!(u32, box_uint32, lean_unbox_uint32, u32);
+boxed_scalar!(i32, box_uint32, lean_unbox_uint32, u32);
+boxed_scalar!(u64, box_uint64, lean_unbox_uint64, u64);
+boxed_scalar!(i64, box_uint64, lean_unbox_uint64, u64);
 boxed_scalar!(usize, box_usize, lean_unbox_usize, usize);
 boxed_scalar!(isize, box_usize, lean_unbox_usize, usize);
 
 unsafe impl<B: Backend> LeanType<B> for f64 {
     fn into_lean(self) -> Obj {
-        unsafe { box_f64::<B>(self) }
+        B::box_float(self)
     }
     unsafe fn from_lean(o: Obj) -> Self {
         unsafe { rt::lean_unbox_float(o) }
@@ -136,7 +92,7 @@ unsafe impl<B: Backend> LeanType<B> for f64 {
 
 unsafe impl<B: Backend> LeanType<B> for f32 {
     fn into_lean(self) -> Obj {
-        unsafe { box_f32::<B>(self) }
+        B::box_float32(self)
     }
     unsafe fn from_lean(o: Obj) -> Self {
         unsafe { rt::lean_unbox_float32(o) }
@@ -145,7 +101,7 @@ unsafe impl<B: Backend> LeanType<B> for f32 {
 
 unsafe impl<B: Backend> LeanType<B> for char {
     fn into_lean(self) -> Obj {
-        unsafe { box_u32::<B>(self as u32) }
+        B::box_uint32(self as u32)
     }
     unsafe fn from_lean(o: Obj) -> Self {
         let code = unsafe { rt::lean_unbox_uint32(o) };
@@ -402,7 +358,7 @@ pub mod facade {
     /// `v` must be a valid unboxed representation of a `T`.
     pub unsafe fn from_u32<B: Backend, T: LeanType<B>>(v: u32) -> T {
         unsafe {
-            let o = box_u32::<B>(v);
+            let o = B::box_uint32(v);
             let r = T::from_lean(o);
             B::dec(o);
             r
@@ -416,7 +372,7 @@ pub mod facade {
     /// `v` must be a valid unboxed representation of a `T`.
     pub unsafe fn from_u64<B: Backend, T: LeanType<B>>(v: u64) -> T {
         unsafe {
-            let o = box_u64::<B>(v);
+            let o = B::box_uint64(v);
             let r = T::from_lean(o);
             B::dec(o);
             r
@@ -430,7 +386,7 @@ pub mod facade {
     /// `v` must be a valid unboxed representation of a `T`.
     pub unsafe fn from_usize<B: Backend, T: LeanType<B>>(v: usize) -> T {
         unsafe {
-            let o = box_usize::<B>(v);
+            let o = B::box_usize(v);
             let r = T::from_lean(o);
             B::dec(o);
             r
@@ -444,7 +400,7 @@ pub mod facade {
     /// `v` must be a valid unboxed representation of a `T`.
     pub unsafe fn from_f64<B: Backend, T: LeanType<B>>(v: f64) -> T {
         unsafe {
-            let o = box_f64::<B>(v);
+            let o = B::box_float(v);
             let r = T::from_lean(o);
             B::dec(o);
             r
@@ -458,7 +414,7 @@ pub mod facade {
     /// `v` must be a valid unboxed representation of a `T`.
     pub unsafe fn from_f32<B: Backend, T: LeanType<B>>(v: f32) -> T {
         unsafe {
-            let o = box_f32::<B>(v);
+            let o = B::box_float32(v);
             let r = T::from_lean(o);
             B::dec(o);
             r

@@ -532,23 +532,20 @@ impl<'e, 'a> FnCtx<'e, 'a> {
                     let setter = scalar_accessor(*ty, "set")?;
                     w.line(format!("{setter}(x_{var}, {}, x_{value});", word_offset(*index, *offset)));
                 }
-                Stmt::Inc { var, count, checked, persistent } => {
+                Stmt::Inc { var, count, persistent, .. } => {
                     if !persistent {
-                        w.line(match (*count == 1, *checked) {
-                            (true, true) => format!("lungo_inc(x_{var});"),
-                            (true, false) => format!("lungo_inc_ref(x_{var});"),
-                            (false, true) => format!("lungo_inc_n(x_{var}, {count});"),
-                            (false, false) => format!("lungo_inc_ref_n(x_{var}, {count});"),
+                        w.line(match count {
+                            1 => format!("lungo_inc(x_{var});"),
+                            _ => format!("lungo_inc_n(x_{var}, {count});"),
                         });
                     }
                 }
-                Stmt::Dec { var, count, checked, persistent } => {
+                Stmt::Dec { var, count, persistent, .. } => {
                     if *count != 1 {
                         return Err(CodegenError::adapter(&self.decl.name, "decrement by more than one"));
                     }
                     if !persistent {
-                        let f = if *checked { "lungo_dec" } else { "lungo_dec_ref" };
-                        w.line(format!("{f}(x_{var});"));
+                        w.line(format!("lungo_dec(x_{var});"));
                     }
                 }
                 Stmt::Del { var } => w.line(format!("lungo_del_object(x_{var});")),
@@ -791,4 +788,29 @@ fn scalar_accessor(ty: IrType, op: &str) -> Result<String, CodegenError> {
         }
     };
     Ok(format!("lungo_ctor_{op}_{kind}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// TEST0445: references are counted with a check for a scalar in C as in Rust
+    #[test]
+    fn test0445_references_are_counted_with_a_check_for_a_scalar() {
+        let inc = |count| Stmt::Inc { var: 1, count, checked: false, persistent: false };
+        let dec = Stmt::Dec { var: 1, count: 1, checked: false, persistent: false };
+        let block = Block { stmts: vec![inc(1), inc(3), dec], terminator: Terminator::Ret { arg: Arg::Erased } };
+        let param = Param { var: 1, ty: IrType::Tobject, borrow: false };
+        let (name, module, result) = ("f".to_owned(), "M".to_owned(), IrType::Tagged);
+        let decl =
+            Declaration { name, module, origin: None, params: vec![param], result, body: Body::Function { block } };
+        let (externs, sources) = (ExternPlan::default(), SourceIndex::new(&[], ""));
+        let (decls, init_values) = (HashMap::new(), HashMap::new());
+        let e = Emitter { decls, externs: &externs, sources: &sources, init_values, prefix: "p_" };
+        let mut w = Writer::new();
+        e.declaration(&mut w, &decl).expect("a valid declaration");
+        let text = w.finish();
+        let counted: Vec<&str> = text.lines().map(str::trim).filter(|l| l.contains("(x_1")).collect();
+        assert_eq!(counted, ["lungo_inc(x_1);", "lungo_inc_n(x_1, 3);", "lungo_dec(x_1);"]);
+    }
 }

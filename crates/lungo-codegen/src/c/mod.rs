@@ -276,8 +276,8 @@ fn emit_initialize(w: &mut Writer, input: &ProgramInput, emitter: &Emitter) {
     let prefix = emitter.prefix;
     let program = &input.success.bir;
     w.open(format!("static uint64_t {prefix}initialize_once(void) {{"));
-    w.line(comment("A runtime of another C ABI version does not define lungo_abi_v3: linking fails."));
-    w.line("if (lungo_abi_v3() != LUNGO_ABI_VERSION) lungo_panic_unreachable();");
+    w.line(comment("A runtime of another C ABI version does not define lungo_abi_v4: linking fails."));
+    w.line("if (lungo_abi_v4() != LUNGO_ABI_VERSION) lungo_panic_unreachable();");
     w.line(comment("Initializers may call the host's operations: every facility must be provided."));
     w.line(format!("{prefix}check_facilities();"));
     if let Ok(exports) = runtime_exports(input.success) {
