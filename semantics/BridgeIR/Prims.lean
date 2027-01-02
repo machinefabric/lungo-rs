@@ -606,6 +606,7 @@ def numberPrims : List (String × Prim) := [
   ("lean_float32_mul", binary fun a b => do return .float32 ((← float32 a) * (← float32 b))),
   ("lean_float32_of_bits", unary fun a => do return .float32 (Float32.ofBits (← u32 a))),
   ("lean_float32_to_float", unary fun a => do return .float (← float32 a).toFloat),
+  ("lean_float32_scaleb", binary fun a b => do return .float32 (Float32.scaleB (← float32 a) (← int b))),
   ("lean_float32_to_bits", unary fun a => do return .u32 (← float32 a).toBits),
   ("lean_float32_to_string", unary fun a => do mkStr (← float32 a).toString),
   ("lean_float32_to_uint8", unary fun a => do return .u8 (← float32 a).toUInt8),
