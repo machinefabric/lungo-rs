@@ -77,7 +77,7 @@ Con la feature `serde` del crate `lungo`, i tipi della facciata implementano `Se
 
 ```toml
 [dependencies]
-lungo = { version = "1.155.580", features = ["serde"] }
+lungo = { version = "1.156.598", features = ["serde"] }
 ```
 
 | Rust | Serializzato come |

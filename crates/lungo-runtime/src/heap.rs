@@ -117,13 +117,20 @@ thread_local! {
     static CLOSER: Closer = const { Closer(Cell::new(false)) };
 }
 
+/// This thread's heap. Only its address is taken through the thread-local's closure: with the work of an
+/// allocation in there, the compiler leaves that work a function of its own in large callers.
+#[inline(always)]
+fn heap() -> *mut Heap {
+    HEAP.with(UnsafeCell::get)
+}
+
 /// Closes the thread's heap when the thread ends.
 struct Closer(Cell<bool>);
 
 impl Drop for Closer {
     fn drop(&mut self) {
         if self.0.get() {
-            HEAP.with(|h| unsafe { (*h.get()).close() });
+            unsafe { (*heap()).close() };
         }
     }
 }
@@ -141,8 +148,8 @@ pub const fn round(size: usize) -> usize {
 /// `size` is a multiple of [`STEP`] between [`STEP`] and [`SMALL_MAX`].
 #[inline(always)]
 pub unsafe fn alloc(size: usize, beats: u64) -> *mut u8 {
-    HEAP.with(|h| unsafe {
-        let h = h.get();
+    let h = heap();
+    unsafe {
         (*h).allocated = (*h).allocated.wrapping_add(beats * HEARTBEAT + size as u64);
         let class = (&raw mut (*h).classes as *mut Class).add(size / STEP);
         let block = (*class).free;
@@ -151,7 +158,7 @@ pub unsafe fn alloc(size: usize, beats: u64) -> *mut u8 {
         }
         (*class).free = (*block).next;
         block as *mut u8
-    })
+    }
 }
 
 #[inline]
@@ -187,12 +194,12 @@ pub unsafe fn free(block: *mut u8, size: usize) {
 /// As for [`free`].
 #[inline(always)]
 pub unsafe fn free_uncounted(block: *mut u8, size: usize) {
-    HEAP.with(|h| unsafe {
-        let class = (&raw mut (*h.get()).classes as *mut Class).add(size / STEP);
+    unsafe {
+        let class = (&raw mut (*heap()).classes as *mut Class).add(size / STEP);
         let block = block as *mut Block;
         (*block).next = (*class).free;
         (*class).free = block;
-    })
+    }
 }
 
 pub const COUNT_BY: usize = 32 * 1024;
@@ -200,37 +207,41 @@ pub const COUNT_BY: usize = 32 * 1024;
 /// Counts freed bytes, and now and then looks at what the thread holds.
 #[inline(always)]
 pub fn count_freed(bytes: usize) {
-    HEAP.with(|h| unsafe {
-        let h = h.get();
+    let h = heap();
+    unsafe {
         (*h).budget -= bytes as isize;
         if (*h).budget < 0 {
             (*h).look();
         }
-    })
+    }
 }
 
 /// Counts heartbeats apart from an allocation.
 #[inline]
 pub fn add_heartbeat() {
-    HEAP.with(|h| unsafe { (*h.get()).heartbeats = (*h.get()).heartbeats.wrapping_add(1) });
+    let h = heap();
+    unsafe { (*h).heartbeats = (*h).heartbeats.wrapping_add(1) };
 }
 
 /// The heartbeats of this thread: one for each small object it allocated.
 pub fn heartbeats() -> u64 {
-    HEAP.with(|h| unsafe { (*h.get()).heartbeats.wrapping_add((*h.get()).allocated >> 32) })
+    let h = heap();
+    unsafe { (*h).heartbeats.wrapping_add((*h).allocated >> 32) }
 }
 
 pub fn set_heartbeats(n: u64) {
-    HEAP.with(|h| unsafe { (*h.get()).heartbeats = n.wrapping_sub((*h.get()).allocated >> 32) });
+    let h = heap();
+    unsafe { (*h).heartbeats = n.wrapping_sub((*h).allocated >> 32) };
 }
 
 /// The bytes this thread has allocated and freed in all.
 #[doc(hidden)]
 pub fn total() -> (u64, u64) {
-    HEAP.with(|h| unsafe {
-        let (allocated, freed) = (*h.get()).since_last_look();
-        ((*h.get()).total.0 + allocated, (*h.get()).total.1 + freed)
-    })
+    let h = heap();
+    unsafe {
+        let (allocated, freed) = (*h).since_last_look();
+        ((*h).total.0 + allocated, (*h).total.1 + freed)
+    }
 }
 
 impl Heap {

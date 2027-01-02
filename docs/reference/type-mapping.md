@@ -75,7 +75,7 @@ With the `serde` feature of the `lungo` crate, the facade types implement `serde
 
 ```toml
 [dependencies]
-lungo = { version = "1.155.580", features = ["serde"] }
+lungo = { version = "1.156.598", features = ["serde"] }
 ```
 
 | Rust | Serialized as |
