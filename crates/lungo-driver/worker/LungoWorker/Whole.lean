@@ -425,12 +425,23 @@ def reachable (fs : Functions) (roots : Array Name) : Functions := Id.run do
     work := work ++ (callsOf f.decl.body #[]).map (·.1)
   return seen
 
+/-- Marks the stage's functions that are made from an exported one, or from `main`, as exported too. Lean
+looks that up by the exact name of a function when it decides which parameters a function borrows: whoever
+calls an exported symbol hands every object over. (`@[noinline]` and `@[never_extract]` it finds through the
+name that the stage's is made from.) -/
+def keepExports (names : Array Name) : CoreM Unit := do
+  for n in names do
+    let env ← getEnv
+    if isExport env n then
+      setEnv (← ofExcept <| exportAttr.setParam env (named n) ((getExportNameFor? env n).getD n))
+
 /-- The IR of the program that `roots` reach. The functions have `mark` at the end of their names; what
 is not in the result is a function of the runtime or a value of a module's initializer. -/
 def compile (roots : Array Name) : CoreM (Array Lean.IR.Decl) := do
   let env ← getEnv
   let gathered ← gather roots
   let here n := if gathered.contains n then named n else n
+  keepExports gathered.keysArray
   let mut fs : Functions := gathered.fold (init := {}) fun fs n f =>
     fs.insert (named n) { f with decl := { f.decl with body := rename here f.decl.body } }
   let roots := roots.map here

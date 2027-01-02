@@ -85,18 +85,25 @@ fn test0451_a_loop_carries_the_fields_of_its_object() {
     assert!(lean.iter().all(|d| !d.name.contains("._w")), "the stage left a function in a program compiled without it");
 }
 
-/// TEST0452: what is used from outside keeps its name and parameters in the whole-program stage, and marked
-/// functions and constants stay apart
+/// TEST0452: what is used from outside keeps its name and the types of its parameters in the whole-program
+/// stage, an exported symbol and `main` also own them, and marked functions and constants stay apart
 #[test]
 fn test0452_exports_marked_functions_and_constants_stay() {
     let (whole, lean) = (program("test0452", true), program("test0452", false));
-    for name in
-        ["Whole.step", "Whole.loop", "Whole.run", "Whole.apart", "Whole.again", "Whole.constant", "Whole.useAll"]
+    for name in ["Whole.step", "Whole.loop", "Whole.run", "Whole.last", "Whole.apart", "Whole.again", "Whole.constant"]
     {
-        let types = |p: &[Declaration]| named(p, name).params.iter().map(|p| p.ty).collect::<Vec<_>>();
-        assert_eq!(types(&whole).len(), types(&lean).len(), "{name}");
-        assert_eq!(named(&whole, name).result.is_scalar(), named(&lean, name).result.is_scalar(), "{name}");
+        let types = |p: &[Declaration]| {
+            let d = named(p, name);
+            (d.params.iter().map(|p| p.ty).collect::<Vec<_>>(), d.result)
+        };
+        assert_eq!(types(&whole), types(&lean), "{name}");
     }
+    // Each only reads its parameter, which would be borrowed if the function were called from Lean alone.
+    for name in ["Whole.length", "main"] {
+        assert_eq!(named(&whole, name).params, named(&lean, name).params, "{name}");
+        assert!(named(&whole, name).params.iter().all(|p| !p.borrow), "{name}");
+    }
+    assert!(named(&whole, "Whole.last").params[0].borrow, "a function that only reads its parameter borrows it");
     let used = calls(named(&whole, "Whole.useAll"));
     for name in ["Whole.apart", "Whole.again", "Whole.constant"] {
         assert!(used.contains(name), "{name} was put in place of its use: {used:?}");

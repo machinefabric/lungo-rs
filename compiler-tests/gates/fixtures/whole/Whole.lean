@@ -89,6 +89,12 @@ inductive Refusal where
 and then has no branch for two different ones. -/
 def isEmpty (r : Refusal) : Bool := r = .empty
 
+/-- Only reads its parameter, which whoever calls the symbol hands over all the same. -/
+@[export whole_length] def length (xs : Array Nat) : Nat := xs.size
+
+/-- Reads it too, and has no symbol. -/
+def last (xs : Array Nat) (n : Nat) : Nat := (xs.getD (length xs - 1) 0) + n
+
 @[noinline] def apart (n : Nat) : Nat := n + 1
 @[never_extract] def again (n : Nat) : Nat := n + 2
 def constant : Nat := (List.range 10).foldl (· + ·) 0
@@ -104,3 +110,6 @@ partial def halve (n : Nat) : Nat := if n % 2 == 0 && n != 0 then halve (n / 2) 
 def rests (n : Nat) : Nat := fast n + halve n + (outside n.toUInt64).toNat
 
 end Whole
+
+/-- Only reads its arguments. -/
+def main (args : List String) : IO UInt32 := return args.length.toUInt32
