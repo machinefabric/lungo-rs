@@ -32,6 +32,7 @@ pub const WORKER_SOURCES: &[(&str, &str)] = &[
     ("LungoWorker/Lake.lean", include_str!("../worker/LungoWorker/Lake.lean")),
     ("LungoWorker/LCNFAdapter.lean", include_str!("../worker/LungoWorker/LCNFAdapter.lean")),
     ("LungoWorker/Protocol.lean", include_str!("../worker/LungoWorker/Protocol.lean")),
+    ("LungoWorker/Whole/Code.lean", include_str!("../worker/LungoWorker/Whole/Code.lean")),
 ];
 
 /// The path of the module holding what differs between Lean releases.

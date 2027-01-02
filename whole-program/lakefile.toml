@@ -1,0 +1,13 @@
+# The proof that the whole-program stage changes nothing a program computes. It is about the very
+# definitions the worker runs: the library LungoWorker here is the worker's own source.
+name = "whole-program"
+version = "0.1.0"
+defaultTargets = ["WholeProgram"]
+
+[[lean_lib]]
+name = "WholeProgram"
+
+[[lean_lib]]
+name = "LungoWorker"
+srcDir = "../crates/lungo-driver/worker"
+roots = ["LungoWorker.Whole.Code"]
