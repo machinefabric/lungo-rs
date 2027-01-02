@@ -268,6 +268,7 @@ pub fn run_main(initialize: impl FnOnce(), main: MainFn, returns_exit_code: bool
     initialize();
     end_initialization();
     let run = move || -> i32 {
+        crate::heap::leave_blocks_to_the_next_thread();
         unsafe {
             let res = match main {
                 MainFn::NoArgs(f) => f(),

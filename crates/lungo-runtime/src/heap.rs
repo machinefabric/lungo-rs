@@ -13,7 +13,8 @@
 //! longer needed goes back to the system. Therefore
 //!
 //! * a thread that waits holds no more than its share ([`Store::share`]) for long, and one that
-//!   ends holds nothing;
+//!   ends holds nothing (the main thread of a program leaves its blocks to the next one that
+//!   starts, since most often the process ends with it);
 //! * after a peak the process becomes smaller again;
 //! * where memory cannot be given back (WebAssembly), it is at least used again for any size.
 //!
@@ -71,8 +72,33 @@ struct Class {
     run: usize,
 }
 
+impl Class {
+    /// A block of `size` bytes, the size of this class, if there is one.
+    unsafe fn pop(&mut self, size: usize) -> Option<*mut u8> {
+        unsafe {
+            let block = self.free;
+            if !block.is_null() {
+                self.free = (*block).next;
+                Some(block as *mut u8)
+            } else if self.fresh != self.fresh_end {
+                let block = self.fresh;
+                self.fresh = block.add(size);
+                Some(block)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The blocks of a thread that has none.
+const NOTHING: [Class; CLASSES] =
+    [const { Class { free: null_mut(), fresh: null_mut(), fresh_end: null_mut(), run: FIRST_RUN } }; CLASSES];
+
 struct Heap {
     classes: [Class; CLASSES],
+    /// Whether the thread, when it ends, leaves its blocks to the next one as they are.
+    leaves: bool,
     /// Since the last look: the objects allocated in the upper half, their bytes in the lower.
     allocated: u64,
     /// How many more bytes may be freed before the thread looks at what it holds.
@@ -104,7 +130,8 @@ thread_local! {
     // destructors of other thread-local values too; `CLOSER` gives its blocks back.
     static HEAP: UnsafeCell<Heap> = const {
         UnsafeCell::new(Heap {
-            classes: [const { Class { free: null_mut(), fresh: null_mut(), fresh_end: null_mut(), run: FIRST_RUN } }; CLASSES],
+            classes: NOTHING,
+            leaves: false,
             allocated: 0,
             budget: 0,
             held: 0,
@@ -133,6 +160,12 @@ impl Drop for Closer {
             unsafe { (*heap()).close() };
         }
     }
+}
+
+/// Says that the calling thread runs a program's `main`. When it ends, mostly the process does too, and to
+/// give its blocks back one by one would be for nothing: the next thread that starts gets them as they are.
+pub fn leave_blocks_to_the_next_thread() {
+    unsafe { (*heap()).leaves = true };
 }
 
 /// Rounds the size of an object up to a multiple of [`STEP`].
@@ -283,6 +316,12 @@ impl Heap {
     unsafe fn refill(&mut self, size: usize) -> *mut u8 {
         if self.state == State::New {
             self.open();
+            if self.state == State::Open && self.adopt() {
+                let class = &mut self.classes[size / STEP];
+                if let Some(block) = unsafe { class.pop(size) } {
+                    return block;
+                }
+            }
         }
         self.settle();
         let class = &mut self.classes[size / STEP];
@@ -303,17 +342,18 @@ impl Heap {
         };
         self.held += bytes as isize;
         // The block asked for is counted already, by the allocation that came here.
-        unsafe {
-            let block = class.free;
-            if block.is_null() {
-                let block = class.fresh;
-                class.fresh = block.add(size);
-                block
-            } else {
-                class.free = (*block).next;
-                block as *mut u8
-            }
+        unsafe { class.pop(size) }.expect("the store gives at least one block")
+    }
+
+    /// Takes over what the main thread of a program left, if this thread has nothing of its own.
+    fn adopt(&mut self) -> bool {
+        if self.classes.iter().any(|c| !c.free.is_null() || c.fresh != c.fresh_end) {
+            return false;
         }
+        let Some((classes, held)) = store().left.take() else { return false };
+        self.classes = *classes;
+        self.held += held;
+        true
     }
 
     /// Gives blocks back to the store if the thread holds more than its share.
@@ -375,6 +415,17 @@ impl Heap {
     /// Gives back everything; the thread is ending.
     unsafe fn close(&mut self) {
         self.settle();
+        if self.leaves {
+            let classes = std::mem::replace(&mut self.classes, NOTHING);
+            let mut store = store();
+            if store.left.is_none() {
+                store.left = Some((Box::new(classes), self.held));
+                store.threads -= 1;
+                drop(store);
+                return self.closed();
+            }
+            self.classes = classes;
+        }
         unsafe { self.give_back(usize::MAX) };
         let mut store = store();
         for (i, class) in self.classes.iter_mut().enumerate() {
@@ -385,6 +436,11 @@ impl Heap {
             class.fresh_end = null_mut();
         }
         store.threads -= 1;
+        drop(store);
+        self.closed();
+    }
+
+    fn closed(&mut self) {
         self.held = 0;
         self.state = State::Closed;
         self.set_budget(0);
@@ -448,6 +504,8 @@ struct Store {
     bare: usize,
     /// The threads that hold blocks.
     threads: usize,
+    /// What the main thread of a program held when it ended, and how much of it lay unused.
+    left: Option<(Box<[Class; CLASSES]>, isize)>,
 }
 
 // SAFETY: the store owns what its pointers lead to, and is reached through its lock alone.
@@ -461,6 +519,7 @@ static STORE: Mutex<Store> = Mutex::new(Store {
     idle: 0,
     bare: 0,
     threads: 0,
+    left: None,
 });
 
 fn store() -> MutexGuard<'static, Store> {

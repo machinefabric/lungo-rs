@@ -1389,7 +1389,7 @@ float lungo_log10f(float a0);
 double lungo_log2(double a0);
 float lungo_log2f(float a0);
 float lungo_logf(float a0);
-lungo_obj lungo_lungo_nat_to_digits(lungo_obj a0 /* borrowed */, lungo_obj a1 /* borrowed */);
+lungo_obj lungo_nat_to_digits(lungo_obj a0 /* borrowed */, lungo_obj a1 /* borrowed */);
 double lungo_pow(double a0, double a1);
 float lungo_powf(float a0, float a1);
 double lungo_round(double a0);

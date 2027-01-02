@@ -389,3 +389,40 @@ fn test0432_memory_freed_in_one_size_serves_another() {
         }
     });
 }
+
+/// TEST0460: the main thread of a program leaves its blocks to the next thread that starts, in every size,
+/// and programs run one after the other in one process take no more memory than one of them
+#[test]
+fn test0460_a_programs_main_thread_leaves_its_blocks_to_the_next() {
+    alone(|| {
+        let program = || {
+            on_a_thread(|| unsafe {
+                heap::leave_blocks_to_the_next_thread();
+                let made: Vec<Obj> = (0..60_000usize).map(|i| lean_alloc_sarray(1, i % 400, i % 400)).collect();
+                let l = list(100_000);
+                let first = (made[0].addr(), made[59_999].addr());
+                made.into_iter().for_each(|o| lean_dec(o));
+                lean_dec(l);
+                first
+            })
+        };
+        let first = program();
+        let peak = mapped();
+        for _ in 0..30 {
+            program();
+        }
+        // A chunk more, where blocks came to lie otherwise; a few MiB for each program would be far above.
+        assert!(mapped() <= peak + 4 * MIB, "{peak} bytes for one program became {}", mapped());
+        // The next thread finds blocks that the last program freed, and blocks never overlap.
+        on_a_thread(|| unsafe {
+            let made: Vec<Obj> = (0..60_000usize).map(|i| lean_alloc_sarray(1, i % 400, i % 400)).collect();
+            let mut places: Vec<(usize, usize)> =
+                made.iter().enumerate().map(|(i, o)| (o.addr(), 24 + i % 400)).collect();
+            places.sort_unstable();
+            assert!(places.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "two blocks overlap");
+            made.into_iter().for_each(|o| lean_dec(o));
+        });
+        assert!(first.0 != first.1);
+        assert!(in_use() <= MIB, "a thread that is no program's main gives everything back: {}", in_use());
+    });
+}

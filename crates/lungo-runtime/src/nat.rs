@@ -414,7 +414,7 @@ pub mod externs {
 
         /// `Nat.toDigits base n`, which Lean's library computes by dividing the whole number once for
         /// every digit. Programs compiled as a whole call this in its place.
-        fn lungo_nat_to_digits(base: b_obj, n: b_obj) -> obj {
+        fn nat_to_digits(base: b_obj, n: b_obj) -> obj as lungo_nat_to_digits {
             let mut list = lean_box(0);
             for digit in digits_from_last(base, n) {
                 let cell = lean_alloc_ctor(1, 2, 0);
@@ -540,7 +540,7 @@ mod tests {
                 }
                 unsafe {
                     let (b, x) = (nat_from_biguint(base.clone()), nat_from_biguint(n.clone()));
-                    let list = lungo_nat_to_digits(b, x);
+                    let list = nat_to_digits(b, x);
                     let (mut text, mut cell) = (String::new(), list);
                     while !cell.is_scalar() {
                         text.push(char::from_u32(lean_unbox(lean_ctor_get(cell, 0)) as u32).unwrap());
