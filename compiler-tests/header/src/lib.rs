@@ -59,3 +59,6 @@ impl Bits for Obj {
 }
 
 include!(concat!(env!("OUT_DIR"), "/inline.rs"));
+
+// `fused` and `fast`: operations on floats, one after the other, as two sets of flags compile them.
+include!(concat!(env!("OUT_DIR"), "/floats.rs"));

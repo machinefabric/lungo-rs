@@ -1984,9 +1984,53 @@ LUNGO_INLINE uint32_t lungo_inline_lean_isize_to_int32(size_t a) { return (uint3
 LUNGO_INLINE uint64_t lungo_inline_lean_isize_to_int64(size_t a) { return (uint64_t)(int64_t)(ptrdiff_t)a; }
 
 /* Floating point. */
+/* Every result is rounded by itself, as in Lean. A compiler that may compute `a * b + c` in one
+   instruction rounds once: GCC does so wherever the processor can, unless it is told not to, MSVC
+   did before Visual Studio 2022, and Clang does with -ffp-contract=fast. So a product is hidden
+   from what uses it, and MSVC told once for the whole file. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma fp_contract(off)
+#define LUNGO_ROUNDED(x) ((void)0)
+#elif defined(__wasm__) || (defined(__x86_64__) && !defined(__FMA__) && !defined(__FMA4__))
+/* The processor the program is compiled for has no such instruction. */
+#define LUNGO_ROUNDED(x) ((void)0)
+#elif defined(__x86_64__)
+#define LUNGO_ROUNDED(x) __asm__("" : "+x"(x))
+#elif defined(__aarch64__)
+#define LUNGO_ROUNDED(x) __asm__("" : "+w"(x))
+#else
+#define LUNGO_ROUNDED(x) __asm__("" : "+m"(x))
+#endif
+
+/* With -ffast-math and the like a compiler takes sums apart and knows no NaN. The runtime was
+   compiled without, so it computes then. */
+#if defined(__FAST_MATH__) || defined(_M_FP_FAST) || defined(__ASSOCIATIVE_MATH__) ||            \
+    defined(__RECIPROCAL_MATH__) || defined(__NO_SIGNED_ZEROS__) ||                              \
+    (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ > 0)
+LUNGO_INLINE double lungo_inline_lean_float_add(double a, double b) { return lungo_lean_float_add(a, b); }
+LUNGO_INLINE double lungo_inline_lean_float_sub(double a, double b) { return lungo_lean_float_sub(a, b); }
+LUNGO_INLINE double lungo_inline_lean_float_mul(double a, double b) { return lungo_lean_float_mul(a, b); }
+LUNGO_INLINE double lungo_inline_lean_float_div(double a, double b) { return lungo_lean_float_div(a, b); }
+LUNGO_INLINE double lungo_inline_lean_float_negate(double a) { return lungo_lean_float_negate(a); }
+LUNGO_INLINE uint8_t lungo_inline_lean_float_beq(double a, double b) { return lungo_lean_float_beq(a, b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_float_decLe(double a, double b) { return lungo_lean_float_decLe(a, b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_float_decLt(double a, double b) { return lungo_lean_float_decLt(a, b); }
+LUNGO_INLINE float lungo_inline_lean_float32_add(float a, float b) { return lungo_lean_float32_add(a, b); }
+LUNGO_INLINE float lungo_inline_lean_float32_sub(float a, float b) { return lungo_lean_float32_sub(a, b); }
+LUNGO_INLINE float lungo_inline_lean_float32_mul(float a, float b) { return lungo_lean_float32_mul(a, b); }
+LUNGO_INLINE float lungo_inline_lean_float32_div(float a, float b) { return lungo_lean_float32_div(a, b); }
+LUNGO_INLINE float lungo_inline_lean_float32_negate(float a) { return lungo_lean_float32_negate(a); }
+LUNGO_INLINE uint8_t lungo_inline_lean_float32_beq(float a, float b) { return lungo_lean_float32_beq(a, b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_float32_decLe(float a, float b) { return lungo_lean_float32_decLe(a, b); }
+LUNGO_INLINE uint8_t lungo_inline_lean_float32_decLt(float a, float b) { return lungo_lean_float32_decLt(a, b); }
+#else
 LUNGO_INLINE double lungo_inline_lean_float_add(double a, double b) { return a + b; }
 LUNGO_INLINE double lungo_inline_lean_float_sub(double a, double b) { return a - b; }
-LUNGO_INLINE double lungo_inline_lean_float_mul(double a, double b) { return a * b; }
+LUNGO_INLINE double lungo_inline_lean_float_mul(double a, double b) {
+    double product = a * b;
+    LUNGO_ROUNDED(product);
+    return product;
+}
 LUNGO_INLINE double lungo_inline_lean_float_div(double a, double b) { return a / b; }
 LUNGO_INLINE double lungo_inline_lean_float_negate(double a) { return -a; }
 LUNGO_INLINE uint8_t lungo_inline_lean_float_beq(double a, double b) { return a == b; }
@@ -1994,12 +2038,17 @@ LUNGO_INLINE uint8_t lungo_inline_lean_float_decLe(double a, double b) { return 
 LUNGO_INLINE uint8_t lungo_inline_lean_float_decLt(double a, double b) { return a < b; }
 LUNGO_INLINE float lungo_inline_lean_float32_add(float a, float b) { return a + b; }
 LUNGO_INLINE float lungo_inline_lean_float32_sub(float a, float b) { return a - b; }
-LUNGO_INLINE float lungo_inline_lean_float32_mul(float a, float b) { return a * b; }
+LUNGO_INLINE float lungo_inline_lean_float32_mul(float a, float b) {
+    float product = a * b;
+    LUNGO_ROUNDED(product);
+    return product;
+}
 LUNGO_INLINE float lungo_inline_lean_float32_div(float a, float b) { return a / b; }
 LUNGO_INLINE float lungo_inline_lean_float32_negate(float a) { return -a; }
 LUNGO_INLINE uint8_t lungo_inline_lean_float32_beq(float a, float b) { return a == b; }
 LUNGO_INLINE uint8_t lungo_inline_lean_float32_decLe(float a, float b) { return a <= b; }
 LUNGO_INLINE uint8_t lungo_inline_lean_float32_decLt(float a, float b) { return a < b; }
+#endif
 LUNGO_INLINE float lungo_inline_lean_float_to_float32(double a) { return (float)a; }
 LUNGO_INLINE double lungo_inline_lean_float32_to_float(float a) { return a; }
 

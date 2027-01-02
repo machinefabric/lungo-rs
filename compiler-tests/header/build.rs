@@ -84,4 +84,56 @@ fn main() {
     std::fs::write(&source, c).expect("writable OUT_DIR");
     std::fs::write(out.join("lungo.h"), HEADER).expect("writable OUT_DIR");
     cc::Build::new().include(&out).file(&source).compile("lungo_inline");
+
+    // Operations on floats, one after the other, for a processor that has a product and a sum in one
+    // instruction: with the flag that lets the compiler use it, which is GCC's default, and with
+    // the one that lets it do as it likes with floats.
+    let mut c = String::from("#include \"lungo.h\"\n#define NAME2(a, b) a##_##b\n#define NAME1(a, b) NAME2(a, b)\n");
+    let mut rust = String::new();
+    for (w, c_type, ty) in [("float", "double", "f64"), ("float32", "float", "f32")] {
+        let op = |name: &str| format!("lungo_inline_lean_{w}_{name}");
+        let (add, sub, mul, negate, beq) = (op("add"), op("sub"), op("mul"), op("negate"), op("beq"));
+        for (name, value) in [
+            ("add", format!("{add}({mul}(a, b), c)")),
+            ("add_to", format!("{add}(c, {mul}(a, b))")),
+            ("sub", format!("{sub}({mul}(a, b), c)")),
+            ("sub_from", format!("{sub}(c, {mul}(a, b))")),
+            ("negate", format!("{add}({negate}({mul}(a, b)), c)")),
+            ("negate_sub", format!("{sub}({negate}({mul}(a, b)), c)")),
+            ("add_and_sub", format!("{sub}({add}(a, c), a)")),
+            ("same", format!("{beq}(a, a)")),
+        ] {
+            writeln!(c, "{c_type} NAME1(MODE, {w}_{name})({c_type} a, {c_type} b, {c_type} c) {{ (void)b, (void)c; return {value}; }}")
+                .unwrap();
+            writeln!(rust, "        pub fn MODE_{w}_{name}(a: {ty}, b: {ty}, c: {ty}) -> {ty};").unwrap();
+        }
+    }
+    let rust: String = ["fused", "fast"]
+        .map(|mode| {
+            let functions = rust.replace("pub fn MODE_", &format!("#[link_name = \"{mode}_@\"]\n        pub fn "));
+            let functions: String = functions
+                .split_inclusive(";\n")
+                .map(|f| {
+                    let name = f.split("pub fn ").nth(1).and_then(|f| f.split('(').next()).expect("a function");
+                    f.replace('@', name)
+                })
+                .collect();
+            format!("pub mod {mode} {{\n    unsafe extern \"C\" {{\n{functions}    }}\n}}\n")
+        })
+        .concat();
+    std::fs::write(out.join("floats.rs"), rust).expect("writable OUT_DIR");
+    let source = out.join("floats.c");
+    std::fs::write(&source, c).expect("writable OUT_DIR");
+    for (mode, flag, msvc_flag) in
+        [("fused", "-ffp-contract=fast", "/fp:contract"), ("fast", "-ffast-math", "/fp:fast")]
+    {
+        let mut build = cc::Build::new();
+        let msvc = build.get_compiler().is_like_msvc();
+        build.include(&out).file(&source).define("MODE", mode).opt_level(2);
+        build.flag_if_supported(if msvc { msvc_flag } else { flag });
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+            build.flag(if msvc { "/arch:AVX2" } else { "-mfma" });
+        }
+        build.compile(&format!("lungo_floats_{mode}"));
+    }
 }

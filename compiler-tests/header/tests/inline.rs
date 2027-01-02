@@ -348,3 +348,50 @@ fn test0446_a_constructor_object_is_the_same_in_c_and_in_the_runtime() {
         }
     }
 }
+
+/// TEST0448: operations on floats are each rounded by themselves, as Lean's are, also where the
+/// processor has an instruction that does two with one rounding and the C compiler is free to use
+/// it, and where the program is compiled with the flag for fast and inexact floats
+#[test]
+fn test0448_operations_on_floats_are_each_rounded_by_themselves() {
+    #[cfg(target_arch = "x86_64")]
+    if !std::arch::is_x86_feature_detected!("fma") {
+        return;
+    }
+    macro_rules! exact {
+        ($flags:ident, $t:ident, $unit:expr, $($name:ident)*) => {
+            let mut told_apart = 0;
+            let near_one = (1..200).flat_map(|i| (1..50).map(move |j| (1.0 + i as $t * $unit, 1.0 - j as $t * $unit)));
+            for (a, b) in near_one.chain([($t::NAN, 1.0), ($t::INFINITY, 0.0), (1e30, 1e-30), (-0.0, 0.0)]) {
+                for c in [-(a * b), a * b, 1.0 / 3.0, -1.0, -0.0] {
+                    told_apart += i32::from(a.mul_add(b, c) != a * b + c);
+                    let product = a * b;
+                    let lean = [
+                        product + c, c + product, product - c, c - product, -product + c, -product - c, a + c - a,
+                        f32::from(u8::from(a == a)) as $t,
+                    ];
+                    let ours = unsafe { [$($flags::$name(a, b, c)),*] };
+                    for (ours, lean) in ours.into_iter().zip(lean) {
+                        let same = if lean.is_nan() { ours.is_nan() } else { ours.to_bits() == lean.to_bits() };
+                        assert!(same, "{} {a:?} {b:?} {c:?}: {ours:?}, and Lean's {lean:?}", stringify!($flags));
+                    }
+                }
+            }
+            assert!(told_apart > 1000, "the numbers tell one rounding from two only {told_apart} times");
+        };
+    }
+    macro_rules! both_widths {
+        ($flags:ident) => {
+            exact!(
+                $flags, f64, f64::EPSILON * 1024.0, float_add float_add_to float_sub float_sub_from float_negate
+                float_negate_sub float_add_and_sub float_same
+            );
+            exact!(
+                $flags, f32, f32::EPSILON * 64.0, float32_add float32_add_to float32_sub float32_sub_from
+                float32_negate float32_negate_sub float32_add_and_sub float32_same
+            );
+        };
+    }
+    both_widths!(fused);
+    both_widths!(fast);
+}
